@@ -869,7 +869,15 @@ class InvoiceController extends Controller
             );
         }
 
+        // An edit that lowers what the teachers are owed (amount paid reduced, a month
+        // removed) takes money back out of their wallets. The first request runs the
+        // whole edit, measures the wallets (WalletImpact), and when money would leave,
+        // rolls back and asks; the dialog resubmits the same fields with this flag.
+        $confirmedDebit = $request->boolean('confirm_wallet_debit');
+
         DB::beginTransaction();
+
+        $ledgerMark = (int) (\App\Models\TeacherWalletEntry::max('id') ?? 0);
 
         try {
             // Normalize membership_id and student_id before validation
@@ -1218,6 +1226,28 @@ class InvoiceController extends Controller
             ];
             $membership->update($updateData);
 
+            $impact = \App\Support\WalletImpact::since($ledgerMark);
+
+            if (\App\Support\WalletImpact::takesMoney($impact) && ! $confirmedDebit) {
+                // Nothing is kept: the invoice reads exactly as before the save.
+                DB::rollBack();
+
+                return redirect()->back()->with('payment_notice', \App\Support\PaymentNotice::confirmWalletDebit(
+                    'Enregistrer cette modification ?',
+                    ['Cette modification de la facture n°'.$invoice->id.' réduit ce que reçoivent les enseignants : la différence sera reprise de leur portefeuille.'],
+                    $impact,
+                    [
+                        'label' => 'Enregistrer et reprendre',
+                        'url' => "/invoices/{$invoice->id}",
+                        'method' => 'put',
+                        // array_merge (not union): a replayed false must not win.
+                        'data' => array_merge($request->except(['_token', '_method']), ['confirm_wallet_debit' => true]),
+                    ]
+                )->toArray());
+            }
+
+            \App\Support\WalletImpact::logConfirmation($invoice, $impact, 'invoice.update');
+
             DB::commit();
 
             return redirect()->back()->with('success', 'Facture mise à jour avec succès.');
@@ -1288,15 +1318,12 @@ class InvoiceController extends Controller
     /**
      * Remove the specified invoice from the database.
      *
-     * Two shapes, depending on the claw-back deadline:
-     *
-     *  - INSIDE the window, deleting is fully reversible in the sense that matters — the
-     *    money comes back out of the teachers' wallets — so it happens straight away.
-     *
-     *  - PAST the window, it is not: the invoice disappears and the teachers keep what they
-     *    were paid, whatever anyone does next. So the first request does NOT delete. It
-     *    returns a dialog saying what will happen and offering the choice; only a request
-     *    carrying `confirm_keep_wallet` goes through with it.
+     * Deleting an invoice ALWAYS takes the teachers' share back out of their wallets,
+     * however old the payment (no deadline since Dec 2026 — see
+     * TeacherMembershipPaymentService). Because that is money leaving a wallet, the
+     * first request runs the whole delete, measures what it took (WalletImpact), rolls
+     * it back and asks; only a request carrying `confirm_wallet_debit` commits. A delete
+     * that takes nothing (unpaid invoice) goes straight through.
      */
     public function destroy(Request $request, $id)
     {
@@ -1304,18 +1331,7 @@ class InvoiceController extends Controller
         $invoice = Invoice::findOrFail($id);
         $this->authorizeInvoice($invoice);
 
-        $paymentService = new \App\Services\TeacherMembershipPaymentService;
-        $preview = $paymentService->previewInvoiceReversal($invoice);
-
-        $needsConfirmation = ! $preview['within_deadline'] && $preview['blocked'] !== [];
-
-        if ($needsConfirmation && ! $request->boolean('confirm_keep_wallet')) {
-            // Nothing has been written. The invoice is untouched and still listed.
-            return redirect()->back()->with(
-                'payment_notice',
-                \App\Support\PaymentNotice::confirmDeletion($preview, $invoice->id)->toArray()
-            );
-        }
+        $confirmed = $request->boolean('confirm_wallet_debit');
 
         try {
             // Captured from inside the transaction so the notice describes what was actually
@@ -1328,7 +1344,9 @@ class InvoiceController extends Controller
             // teacher_membership_payments and invoices. Previously it ran with no
             // transaction, so a failure partway through left teacher wallets already
             // debited while the invoice survived — and deleting it again debited them twice.
-            DB::transaction(function () use ($id, &$reversal) {
+            DB::beginTransaction();
+
+            $impact = \App\Support\WalletImpact::measure(function () use ($id, &$reversal) {
                 $invoice = Invoice::findOrFail($id);
 
                 // Log the activity before deletion
@@ -1397,6 +1415,27 @@ class InvoiceController extends Controller
                 }
             });
 
+            if (\App\Support\WalletImpact::takesMoney($impact) && ! $confirmed) {
+                // Nothing is kept: the invoice is still there and still listed.
+                DB::rollBack();
+
+                return redirect()->back()->with('payment_notice', \App\Support\PaymentNotice::confirmWalletDebit(
+                    'Supprimer cette facture ?',
+                    ['Supprimer la facture n°'.$invoice->id.' reprend aux enseignants ce qu\'elle leur a versé, quelle que soit la date du paiement.'],
+                    $impact,
+                    [
+                        'label' => 'Supprimer et reprendre',
+                        'url' => "/invoices/{$invoice->id}",
+                        'method' => 'delete',
+                        'data' => ['confirm_wallet_debit' => true],
+                    ]
+                )->toArray());
+            }
+
+            \App\Support\WalletImpact::logConfirmation($invoice, $impact, 'invoice.delete');
+
+            DB::commit();
+
             $redirect = redirect()->back()->with('success', 'Facture supprimée.');
 
             $notice = \App\Support\PaymentNotice::fromReversal($reversal);
@@ -1405,6 +1444,10 @@ class InvoiceController extends Controller
                 ? $redirect->with('payment_notice', $notice->toArray())
                 : $redirect;
         } catch (\Throwable $e) {
+            if (DB::transactionLevel() > 0) {
+                DB::rollBack();
+            }
+
             Log::error('Error deleting invoice:', ['invoice_id' => $id, 'error' => $e->getMessage()]);
 
             return redirect()->back()->withErrors([

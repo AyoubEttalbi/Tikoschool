@@ -2,15 +2,17 @@
 
 namespace App\Support;
 
+use App\Services\TeacherMembershipPaymentService;
+
 /**
  * A message about the MONEY side of an action, on its way to a dialog the user must read.
  *
  * WHY THIS IS NOT JUST `with('error', ...)`
  * -----------------------------------------
  * The existing flash channel carries one string and the pages render it as a thin banner —
- * easy to miss, and gone on the next navigation. These notices say things like "the invoice
- * was deleted but Majid keeps 240 DH, because it is 12 days old": a consequence the user
- * cannot undo and has to act on. That needs a dialog they dismiss, and a per-teacher
+ * easy to miss, and gone on the next navigation. These notices say things like "deleting
+ * this invoice takes 240 DH back from Majid's wallet": a consequence the user has to
+ * confirm before it happens. That needs a dialog they dismiss, and a per-teacher
  * breakdown a single string cannot carry.
  *
  * Flashed under `payment_notice` and shared to Inertia as `flash.payment`, where
@@ -89,7 +91,7 @@ class PaymentNotice
      *
      * @param  array<string, mixed>  $outcome
      */
-    public static function fromReversal(array $outcome): ?self
+    public static function fromReversal(array $outcome, ?string $title = null): ?self
     {
         $blocked = $outcome['blocked'] ?? [];
         $applied = $outcome['applied'] ?? [];
@@ -107,7 +109,7 @@ class PaymentNotice
 
         return new self(
             $tone,
-            $blocked === [] ? 'Facture supprimée' : 'Facture supprimée — action requise',
+            $title ?? ($blocked === [] ? 'Facture supprimée' : 'Facture supprimée — action requise'),
             self::reversalSummary($outcome),
             $details,
             [],
@@ -131,13 +133,16 @@ class PaymentNotice
         $messages = [];
         $blocked = $outcome['blocked'] ?? [];
 
-        if (array_filter($blocked, fn ($r) => ($r['reason'] ?? '') === 'deadline_passed') !== []) {
-            $messages[] = 'Dernier paiement de plus de '.($outcome['deadline_days'] ?? 7)
-                .' jours : les enseignants gardent ce qui leur a été versé.';
+        if (array_filter($blocked, fn ($r) => ($r['reason'] ?? '') === 'record_inactive') !== []) {
+            $messages[] = 'Des versements déjà désactivés restent liés à cette facture : régularisez-les à la main.';
         }
 
-        if (array_filter($blocked, fn ($r) => in_array($r['reason'] ?? '', ['wallet_empty', 'wallet_insufficient', 'advance_outstanding'], true)) !== []) {
+        if (array_filter($blocked, fn ($r) => ($r['reason'] ?? '') === 'wallet_insufficient') !== []) {
             $messages[] = 'Un solde n\'a pas permis de tout reprendre.';
+        }
+
+        if (($outcome['debt'] ?? 0) > 0) {
+            $messages[] = 'Une partie avait déjà été versée à l\'enseignant : elle est enregistrée comme dette, déduite de ses prochains gains.';
         }
 
         if (($outcome['total_reversed'] ?? 0) > 0) {
@@ -153,98 +158,6 @@ class PaymentNotice
         }
 
         return $messages;
-    }
-
-    /**
-     * Ask before deleting an invoice whose claw-back window has closed.
-     *
-     * Past the deadline the deletion is not reversible in any sense that helps: the invoice
-     * disappears and the teachers keep the money either way. So the user is shown what will
-     * happen and given the choice, rather than being told about it afterwards.
-     *
-     * @param  array<string, mixed>  $preview  from previewInvoiceReversal()
-     */
-    public static function confirmDeletion(array $preview, int $invoiceId): self
-    {
-        $deadline = $preview['deadline_days'] ?? 7;
-        $details = self::canSeeTeacherAmounts() ? self::breakdown([], $preview['blocked'] ?? []) : [];
-
-        return new self(
-            self::TONE_WARNING,
-            'Supprimer cette facture ?',
-            [
-                "Dernier paiement de plus de {$deadline} jours : les enseignants gardent ce qui leur a été versé.",
-                'Aucun portefeuille ne change, que vous supprimiez ou non.',
-            ],
-            $details,
-            [[
-                'label' => 'Supprimer quand même',
-                'url' => "/invoices/{$invoiceId}",
-                'method' => 'delete',
-                'style' => 'danger',
-                // Echoed back so the server knows the warning was shown and accepted. Without
-                // it the same request would just re-open this dialog for ever.
-                'data' => ['confirm_keep_wallet' => true],
-            ]],
-            $details === [] ? null : self::ADMIN_ONLY_NOTE,
-        );
-    }
-
-    /**
-     * Build the notice for a settled membership delete.
-     *
-     * Nothing moved: the paid invoices were all past the reversal window, so the
-     * teachers keep what they earned and the invoices stay as history. Keeping
-     * money is irreversible and dialog-worthy, hence warning whenever anything
-     * was kept — success only when the membership never paid a dirham.
-     *
-     * @param  array{deadline_days: int, invoices: array<int, array{id: int, amount_paid: float, days_since_payment: int|null}>, rows: array<int, array{teacher_name: string, subject: string|null, kept: float}>, kept_total: float}  $settled
-     */
-    public static function fromSettledMembershipDelete(array $settled): self
-    {
-        $deadline = $settled['deadline_days'] ?? 7;
-        $keptTotal = round((float) ($settled['kept_total'] ?? 0), 2);
-        $admin = self::canSeeTeacherAmounts();
-
-        $messages = $keptTotal > 0
-            ? [
-                "Dernier paiement de plus de {$deadline} jours : les enseignants gardent ce qui leur a été versé.",
-                "Les factures sont conservées comme historique financier ; aucun portefeuille n'a changé.",
-            ]
-            : [
-                'Aucun versement enseignant à reprendre : les portefeuilles ne changent pas.',
-                'Les factures sont conservées comme historique financier.',
-            ];
-
-        // Student-paid totals are cashier history, visible to every role — exactly
-        // like the delete-block details. Per-teacher kept amounts are payroll.
-        $details = [];
-        foreach ($settled['invoices'] ?? [] as $invoice) {
-            $details[] = [
-                'label' => 'Facture n°'.$invoice['id'],
-                'value' => number_format((float) $invoice['amount_paid'], 2, ',', ' ').' DH payés',
-                'note' => 'Conservée (délai dépassé)',
-            ];
-        }
-
-        if ($admin) {
-            foreach ($settled['rows'] ?? [] as $row) {
-                $details[] = [
-                    'label' => trim(($row['teacher_name'] ?? '').' — '.($row['subject'] ?? '')),
-                    'value' => number_format((float) $row['kept'], 2, ',', ' ').' DH',
-                    'note' => self::blockNote('deadline_passed'),
-                ];
-            }
-        }
-
-        return new self(
-            $keptTotal > 0 ? self::TONE_WARNING : self::TONE_SUCCESS,
-            $keptTotal > 0 ? 'Adhésion supprimée — versements conservés' : 'Adhésion supprimée',
-            $messages,
-            $details,
-            [],
-            $admin && ($settled['rows'] ?? []) !== [] ? self::ADMIN_ONLY_NOTE : null,
-        );
     }
 
     /**
@@ -341,106 +254,205 @@ class PaymentNotice
         return $rows;
     }
 
+    /** Recorded with the confirmation (WalletImpact::auditTrail) — said up front. */
+    public const RESPONSIBILITY_LINE = 'En confirmant, cette action est enregistrée à votre nom.';
+
     /**
-     * Ask before a membership teacher-change moves wallet money.
+     * Ask before an action that takes money out of teacher wallets.
      *
-     * The first save attempt writes NOTHING: this dialog shows what confirming WOULD
-     * do — per teacher taken back (or why it is blocked), what kept teachers get
-     * taken and re-credited, and what new teachers are estimated to receive — and the
-     * confirm action resubmits the full payload with the flag, so the server
-     * re-validates everything instead of trusting the preview.
+     * The request that produced this saved NOTHING: the action was simulated
+     * (App\Support\WalletImpact) and rolled back, so the figures are exactly what
+     * confirming will do. The confirm action resubmits the same request with a flag.
      *
-     * Per-teacher figures are admin-only (payroll), exactly like the deletion
-     * dialog: assistants see counts and the blocked warnings, which are the
-     * actionable part for them.
+     * The ADMIN sees every teacher with the amount and the balance it leaves. The
+     * ASSISTANT sees only the NAMES of the teachers whose wallet is debited — never
+     * an amount (payroll) — and is told the confirmation is recorded in their name.
      *
-     * @param  array<string, mixed>  $preview  from TeacherMembershipPaymentService::previewMembershipTeacherChange()
-     * @param  array<string, mixed>  $payload  validated student_id / offer_id / teachers to resubmit on confirm
+     * @param  array<int, string>  $intro  what the action is, in a line or two
+     * @param  array{teachers: array<int, array<string, mixed>>, debited: float, credited: float}  $impact
+     * @param  array{label: string, url: string, method: string, data: array<string, mixed>, style?: string}  $action
      */
-    public static function confirmMembershipChange(array $preview, int $membershipId, array $payload): self
+    public static function confirmWalletDebit(string $title, array $intro, array $impact, array $action): self
     {
-        $reversal = $preview['reversal'] ?? [];
-        $removed = $preview['removed'] ?? [];
-        $added = $preview['added'] ?? [];
-        $kept = $preview['kept_take_back'] ?? [];
         $admin = self::canSeeTeacherAmounts();
 
-        $messages = [];
+        $messages = array_merge($intro, self::impactLines($impact, $admin));
+        $messages[] = self::RESPONSIBILITY_LINE;
 
-        if (($reversal['total_reversed'] ?? 0) > 0) {
-            $messages[] = $admin
-                ? number_format((float) $reversal['total_reversed'], 2, ',', ' ').' DH seront repris des portefeuilles, puis recrédités aux enseignants conservés et versés aux nouveaux.'
-                : 'Les portefeuilles des enseignants seront ajustés : reprise puis reversement.';
+        $details = $admin ? self::impactDetails($impact) : [];
+
+        return new self(
+            self::TONE_WARNING,
+            $title,
+            $messages,
+            $details,
+            [$action + ['style' => 'danger']],
+            $details === [] ? null : self::ADMIN_ONLY_NOTE,
+        );
+    }
+
+    /**
+     * Ask what KIND of membership change this is, before any money moves.
+     *
+     * Changing a teacher (or the offer) is either a CORRECTION of a mistake — the
+     * wrong teacher gives back every month — or a real change FROM THIS MONTH — the
+     * old teacher keeps the months they taught. The system cannot tell them apart, so
+     * the person saving chooses; each button carries its own mode.
+     *
+     * Both outcomes were simulated, so each option states what it will do. When both
+     * modes do the same thing (only running invoices exist) there is no choice to
+     * make and a single confirm button is offered.
+     *
+     * @param  array<string, array{teachers: array<int, array<string, mixed>>, debited: float, credited: float}>  $impacts  keyed by mode
+     * @param  array<string, mixed>  $payload  validated student_id / offer_id / teachers to resubmit
+     */
+    public static function chooseMembershipChange(array $impacts, int $membershipId, array $payload): self
+    {
+        $admin = self::canSeeTeacherAmounts();
+        $correction = $impacts[TeacherMembershipPaymentService::CHANGE_CORRECTION];
+        $fromNow = $impacts[TeacherMembershipPaymentService::CHANGE_FROM_NOW];
+
+        $action = fn (string $label, string $mode, string $style) => [
+            'label' => $label,
+            'url' => "/memberships/{$membershipId}",
+            'method' => 'put',
+            'style' => $style,
+            // The first request saved nothing, so the confirm resubmits the full
+            // payload plus the flag and the chosen mode — the server re-validates
+            // and re-runs everything from scratch.
+            'data' => [
+                'confirm_teachers_change' => true,
+                'change_mode' => $mode,
+                'payload' => $payload,
+            ],
+        ];
+
+        if (self::sameImpact($correction, $fromNow)) {
+            $messages = array_merge(
+                ['Cette modification change ce que reçoivent les enseignants.'],
+                self::impactLines($correction, $admin),
+                [self::RESPONSIBILITY_LINE]
+            );
+            $details = $admin ? self::impactDetails($correction) : [];
+
+            return new self(
+                self::TONE_WARNING,
+                'Modifier les enseignants ?',
+                $messages,
+                $details,
+                [$action('Confirmer la modification', TeacherMembershipPaymentService::CHANGE_CORRECTION, 'danger')],
+                $details === [] ? null : self::ADMIN_ONLY_NOTE,
+            );
         }
 
-        foreach ($reversal['messages'] ?? [] as $message) {
-            $messages[] = $message;
+        $messages = [
+            'Pourquoi modifiez-vous cette adhésion ? Choisissez l\'un des deux boutons :',
+            '« Corriger une erreur » : l\'adhésion était mal saisie. Toutes les factures sont recalculées : l\'ancien enseignant rend tout, le nouveau est payé pour tous les mois.',
+            '« Changer à partir de ce mois » : un vrai changement. Les mois passés restent à l\'enseignant qui les a donnés ; seules les factures du mois en cours et à venir changent.',
+        ];
+
+        foreach (self::impactLines($correction, $admin) as $line) {
+            $messages[] = 'Si correction : '.$line;
         }
 
-        if ($messages === []) {
-            $messages[] = 'Aucun portefeuille ne change.';
+        foreach (self::impactLines($fromNow, $admin) as $line) {
+            $messages[] = 'Si changement à partir de ce mois : '.$line;
         }
+
+        $messages[] = self::RESPONSIBILITY_LINE;
 
         $details = [];
 
         if ($admin) {
-            foreach ($removed as $row) {
-                $details[] = [
-                    'label' => trim(($row['teacher_name'] ?? '').' — '.($row['subject'] ?? '')).' (retiré)',
-                    'value' => number_format((float) $row['amount'], 2, ',', ' ').' DH',
-                    'note' => $row['blocked_reason'] === null
-                        ? 'Sera repris du portefeuille'
-                        : self::blockNote((string) $row['blocked_reason']),
-                ];
+            foreach (self::impactDetails($correction) as $row) {
+                $details[] = ['label' => 'Correction · '.$row['label']] + $row;
             }
 
-            foreach ($kept as $row) {
-                $details[] = [
-                    'label' => trim(($row['teacher_name'] ?? '').' — '.($row['subject'] ?? '')).' (conservé)',
-                    'value' => number_format((float) $row['amount'], 2, ',', ' ').' DH',
-                    'note' => $row['blocked_reason'] === null
-                        ? 'Repris puis recrédité (solde inchangé)'
-                        : self::blockNote((string) $row['blocked_reason']),
-                ];
-            }
-
-            foreach ($added as $row) {
-                $details[] = [
-                    'label' => trim(($row['teacher_name'] ?? '').' — '.($row['subject'] ?? '')).' (ajouté)',
-                    'value' => number_format((float) $row['est_amount'], 2, ',', ' ').' DH',
-                    'note' => 'Sera versé (estimation)',
-                ];
+            foreach (self::impactDetails($fromNow) as $row) {
+                $details[] = ['label' => 'À partir de ce mois · '.$row['label']] + $row;
             }
         }
 
         return new self(
             self::TONE_WARNING,
-            'Modifier les enseignants ?',
+            'Correction ou changement d\'enseignant ?',
             $messages,
             $details,
-            [[
-                'label' => 'Confirmer la modification',
-                'url' => "/memberships/{$membershipId}",
-                'method' => 'put',
-                'style' => 'primary',
-                // The first request saved nothing, so the confirm resubmits the full
-                // payload plus the flag — the server re-validates from scratch.
-                'data' => [
-                    'confirm_teachers_change' => true,
-                    'payload' => $payload,
-                ],
-            ]],
+            [
+                $action('Corriger une erreur', TeacherMembershipPaymentService::CHANGE_CORRECTION, 'danger'),
+                $action('Changer à partir de ce mois', TeacherMembershipPaymentService::CHANGE_FROM_NOW, 'primary'),
+            ],
             $details === [] ? null : self::ADMIN_ONLY_NOTE,
         );
+    }
+
+    /**
+     * The lines every role reads. Names of teachers who lose money are shown to
+     * everyone — the assistant must know whose wallet they touch; amounts only to
+     * the admin.
+     *
+     * @return array<int, string>
+     */
+    private static function impactLines(array $impact, bool $admin): array
+    {
+        $losers = array_values(array_filter($impact['teachers'] ?? [], fn ($row) => $row['net'] < 0));
+        $gainers = array_values(array_filter($impact['teachers'] ?? [], fn ($row) => $row['net'] > 0));
+
+        if ($losers === [] && $gainers === []) {
+            return ['Aucun portefeuille ne change.'];
+        }
+
+        $names = fn (array $rows) => implode(', ', array_map(fn ($row) => $row['teacher_name'] ?: 'Enseignant #'.$row['teacher_id'], $rows));
+        $lines = [];
+
+        if ($losers !== []) {
+            $lines[] = $admin
+                ? number_format((float) $impact['debited'], 2, ',', ' ').' DH seront retirés du portefeuille de : '.$names($losers).'.'
+                : 'De l\'argent sera retiré du portefeuille de : '.$names($losers).'.';
+        }
+
+        if ($gainers !== []) {
+            $lines[] = $admin
+                ? number_format((float) $impact['credited'], 2, ',', ' ').' DH seront versés à : '.$names($gainers).'.'
+                : 'De l\'argent sera versé à : '.$names($gainers).'.';
+        }
+
+        if (array_filter($losers, fn ($row) => ($row['wallet_after'] ?? 0) < 0) !== []) {
+            $lines[] = 'Un portefeuille passera en négatif : la dette sera déduite des prochains gains de l\'enseignant.';
+        }
+
+        return $lines;
+    }
+
+    /**
+     * Per-teacher rows. Admin only — this is payroll.
+     *
+     * @return array<int, array{label: string, value: string, note: string}>
+     */
+    private static function impactDetails(array $impact): array
+    {
+        return array_map(fn ($row) => [
+            'label' => $row['teacher_name'] ?: 'Enseignant #'.$row['teacher_id'],
+            'value' => ($row['net'] > 0 ? '+' : '').number_format((float) $row['net'], 2, ',', ' ').' DH',
+            'note' => $row['wallet_after'] === null
+                ? ''
+                : 'Solde après : '.number_format((float) $row['wallet_after'], 2, ',', ' ').' DH'
+                    .($row['wallet_after'] < 0 ? ' (dette)' : ''),
+        ], $impact['teachers'] ?? []);
+    }
+
+    private static function sameImpact(array $a, array $b): bool
+    {
+        $key = fn (array $impact) => array_map(fn ($row) => [$row['teacher_id'], $row['net']], $impact['teachers'] ?? []);
+
+        return $key($a) === $key($b);
     }
 
     private static function blockNote(string $reason): string
     {
         return match ($reason) {
-            'deadline_passed' => 'Conservé par l\'enseignant (délai dépassé)',
-            'wallet_empty' => 'Non repris : portefeuille déjà vide',
             'wallet_insufficient' => 'Non repris : solde insuffisant',
-            'advance_outstanding' => 'Non repris : avance non encore absorbée',
+            'record_inactive' => 'Versement déjà désactivé : à régulariser',
             'already_reversed' => 'Déjà repris (aucun mouvement)',
             default => 'Non repris',
         };

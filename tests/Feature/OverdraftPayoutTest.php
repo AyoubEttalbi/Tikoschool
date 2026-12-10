@@ -331,7 +331,7 @@ test('a non-payout debit on a negative wallet takes nothing instead of crediting
         ->and(TeacherWalletEntry::where('teacher_id', $teacher->id)->count())->toBe(2);
 });
 
-test('reversing an invoice against an advance is blocked as advance outstanding', function () {
+test('reversing an invoice against an advance deepens the debt instead of being blocked', function () {
     Carbon::setTestNow('2026-10-05 10:00:00');
 
     $scenario = \Tests\Support\PaymentScenario::make(['Math' => 50], ['Math'], 1000);
@@ -359,8 +359,11 @@ test('reversing an invoice against an advance is blocked as advance outstanding'
 
     $outcome = (new \App\Services\TeacherMembershipPaymentService)->reverseInvoicePayments($scenario->invoice->fresh());
 
-    $reasons = collect($outcome['blocked'] ?? [])->pluck('reason')->all();
-
-    expect($reasons)->toContain('advance_outstanding')
-        ->and((float) $teacher->fresh()->wallet)->toBe(-10.0);
+    // Dec 2026 rule: an invoice delete always takes the commission back. The
+    // wallet already ran a -10 advance, so the whole 500 becomes debt — it used to
+    // be reported as "advance_outstanding" and never recovered.
+    expect($outcome['blocked'] ?? [])->toBe([])
+        ->and($outcome['total_reversed'])->toBe(500.0)
+        ->and($outcome['debt'])->toBe(500.0)
+        ->and((float) $teacher->fresh()->wallet)->toBe(-510.0);
 });

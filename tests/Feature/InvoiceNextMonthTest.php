@@ -163,6 +163,9 @@ test('updating an invoice while keeping its own months still works', function ()
         'amountPaid' => 150,
         'rest' => 150,
         'includePartialMonth' => false,
+        // Lowering amountPaid takes the teachers' share of the difference back:
+        // that asks first (WalletImpact), so the test confirms like the dialog does.
+        'confirm_wallet_debit' => true,
     ]);
 
     $response->assertRedirect();
@@ -179,7 +182,7 @@ test('voiding an invoice frees its month for rebilling', function () {
 
     $invoice = Invoice::where('membership_id', $membership->id)->first();
 
-    $this->actingAs($admin)->delete("/invoices/{$invoice->id}")->assertRedirect();
+    $this->actingAs($admin)->delete("/invoices/{$invoice->id}", ['confirm_wallet_debit' => true])->assertRedirect();
 
     expect(Invoice::where('membership_id', $membership->id)->count())->toBe(0);
 
@@ -336,7 +339,7 @@ test('voiding the partial frees the month for a full invoice', function () {
 
     $partial = Invoice::where('membership_id', $membership->id)->first();
 
-    $this->actingAs($admin)->delete("/invoices/{$partial->id}")->assertRedirect();
+    $this->actingAs($admin)->delete("/invoices/{$partial->id}", ['confirm_wallet_debit' => true])->assertRedirect();
 
     $this->assertSoftDeleted('invoices', ['id' => $partial->id]);
 

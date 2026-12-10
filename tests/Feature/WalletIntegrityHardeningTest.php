@@ -420,11 +420,8 @@ test('reassigning a paid membership reverses the old teacher wallet credit', fun
     $notice = session('payment_notice');
     expect($notice)->not->toBeNull('Swapping a teacher must open the confirm dialog.');
 
-    // Confirm with the payload the dialog carries back.
-    $this->actingAs($admin)->put("/memberships/{$membership->id}", [
-        'confirm_teachers_change' => true,
-        'payload' => $notice['actions'][0]['data']['payload'],
-    ]);
+    // Confirm with exactly what the dialog's button carries back (payload + mode).
+    $this->actingAs($admin)->put("/memberships/{$membership->id}", $notice['actions'][0]['data']);
 
     $teacher->refresh();
 

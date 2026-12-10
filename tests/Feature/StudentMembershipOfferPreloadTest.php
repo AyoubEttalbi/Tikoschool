@@ -7,6 +7,7 @@ use App\Models\Student;
 use App\Models\Teacher;
 use App\Models\TeacherWalletEntry;
 use App\Models\User;
+use App\Services\TeacherMembershipPaymentService;
 use Illuminate\Support\Carbon;
 use Inertia\Testing\AssertableInertia as Assert;
 
@@ -140,6 +141,7 @@ test('fresh-paid old-level teacher swap previews then moves on confirm', functio
     // Confirm: old teacher reversed, replacement credited at the OLD offer rate.
     $this->actingAs($admin)->put("/memberships/{$membership->id}", [
         'confirm_teachers_change' => true,
+        'change_mode' => TeacherMembershipPaymentService::CHANGE_FROM_NOW,
         'payload' => $payload,
     ])->assertRedirect();
 
@@ -159,6 +161,7 @@ test('settled old-level teacher swap re-points without moving wallets', function
 
     $this->actingAs($admin)->put("/memberships/{$membership->id}", [
         'confirm_teachers_change' => true,
+        'change_mode' => TeacherMembershipPaymentService::CHANGE_FROM_NOW,
         'payload' => $payload,
     ])->assertRedirect();
 
@@ -191,6 +194,7 @@ test('fresh old-level offer switch reprocesses at the new percentages', function
 
     $this->actingAs($admin)->put("/memberships/{$membership->id}", [
         'confirm_teachers_change' => true,
+        'change_mode' => TeacherMembershipPaymentService::CHANGE_FROM_NOW,
         'payload' => $payload,
     ])->assertRedirect();
 

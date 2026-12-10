@@ -139,9 +139,9 @@ test('reactivation still heals an assigned record that was deactivated with mone
     $s = PaymentScenario::make(['Math' => 50]);
     $s->bill(months: ['2026-09'], total: 1000, paid: 1000, billDate: '2026-09-01');
 
-    // Past the deadline: no claw-back, money stays, record only deactivated.
-    Carbon::setTestNow(now()->copy()->addDays(TeacherMembershipPaymentService::REVERSAL_DEADLINE_DAYS + 1));
-    (new TeacherMembershipPaymentService)->reverseInvoicePayments($s->invoice);
+    // A record deactivated with its money intact — the shape the old past-deadline
+    // path left behind (still present in production data).
+    $s->record('Math')->update(['is_active' => false]);
 
     expect($s->wallet('Math'))->toBe(500.0);
 

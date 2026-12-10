@@ -115,7 +115,11 @@ test('swapping a teacher without confirm previews and writes nothing', function 
     expect($notice)->not->toBeNull('The preview dialog must open.')
         ->and($notice['actions'][0]['data']['confirm_teachers_change'] ?? null)->toBeTrue()
         ->and($notice['actions'][0]['data']['payload']['teachers'][0]['teacherId'] ?? null)
-        ->toBe($replacement->id, 'The confirm action must carry the full payload back.');
+        ->toBe($replacement->id, 'The confirm action must carry the full payload back.')
+        // The only invoice is the running month, so both kinds of change do the
+        // same thing: one button, no question.
+        ->and($notice['actions'])->toHaveCount(1)
+        ->and($notice['actions'][0]['data']['change_mode'] ?? null)->toBe(App\Services\TeacherMembershipPaymentService::CHANGE_CORRECTION);
 });
 
 test('confirming the preview executes the swap', function () {
@@ -130,6 +134,7 @@ test('confirming the preview executes the swap', function () {
 
     $this->actingAs($admin)->put("/memberships/{$membership->id}", [
         'confirm_teachers_change' => true,
+        'change_mode' => App\Services\TeacherMembershipPaymentService::CHANGE_CORRECTION,
         'payload' => $payload,
     ])->assertRedirect();
 
@@ -236,6 +241,7 @@ test('a stale pending flag does not disarm the money path when invoices are paid
 
     $this->actingAs($admin)->put("/memberships/{$membership->id}", [
         'confirm_teachers_change' => true,
+        'change_mode' => App\Services\TeacherMembershipPaymentService::CHANGE_CORRECTION,
         'payload' => [
             'student_id' => $student->id,
             'offer_id' => $offer->id,
@@ -248,9 +254,9 @@ test('a stale pending flag does not disarm the money path when invoices are paid
 });
 
 test('a partially recovered invoice still reprocesses on confirm', function () {
-    // The teacher already cashed out most of the commission, so the reversal can
-    // only take part of it (wallet_insufficient remainder). The kept teacher's
-    // taken share must still be restored — skipping the invoice would short them.
+    // The teacher already cashed out most of the commission. The reversal takes it
+    // all anyway (as a temporary debt), and the kept teacher's share must still be
+    // restored by the reprocess — skipping the invoice would short them.
     $school = App\Models\School::factory()->create();
     $admin = User::factory()->create(['role' => 'admin']);
 
@@ -319,11 +325,12 @@ test('a partially recovered invoice still reprocesses on confirm', function () {
 
     $this->actingAs($admin)->put("/memberships/{$membership->id}", [
         'confirm_teachers_change' => true,
+        'change_mode' => App\Services\TeacherMembershipPaymentService::CHANGE_CORRECTION,
         'payload' => $payload,
     ])->assertRedirect();
 
-    // Commission 350 = 300 cash already out + 50 taken and restored.
-    // Wallet reads 50; the blocked 300 remainder stays flagged in the notice.
+    // Commission 350 = 300 cash already out + 50 in the wallet. The reversal takes the
+    // full 350 (the wallet dips to -300 as a debt) and the reprocess restores it: 50.
     expect((float) $math->fresh()->wallet)->toBe(50.0, 'Taken share restored despite the blocked remainder.')
         ->and(App\Models\TeacherMembershipPayment::where('membership_id', $membership->id)
             ->where('teacher_id', $math->id)->where('is_active', true)->count())->toBe(1)
@@ -398,8 +405,12 @@ test('membership-first then invoice no longer leaks: void the invoice, then dele
     $this->actingAs($admin)->delete("/memberships/{$membership->id}")->assertRedirect();
     expect($membership->fresh()->trashed())->toBeFalse('First delete must be blocked.');
 
-    // Void the invoice through its own flow (within the deadline: full claw-back).
+    // Void the invoice through its own flow: the first request only asks…
     $this->actingAs($admin)->delete("/invoices/{$invoice->id}")->assertRedirect();
+    expect((float) $teacher->fresh()->wallet)->toBe(100.0, 'The first delete only asks.');
+
+    // …the confirmation takes the credit back.
+    $this->actingAs($admin)->delete("/invoices/{$invoice->id}", ['confirm_wallet_debit' => true])->assertRedirect();
     expect((float) $teacher->fresh()->wallet)->toBe(0.0, 'Invoice void reverses the credit.');
 
     $this->actingAs($admin)->delete("/memberships/{$membership->id}")->assertRedirect();

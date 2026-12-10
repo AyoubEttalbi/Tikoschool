@@ -118,7 +118,7 @@ test('voiding October with paid September standing reads pending in October', fu
     coveragePost($this, $admin, $student, $membership, ['2026-10']);
 
     $october = Invoice::where('membership_id', $membership->id)->orderBy('id', 'desc')->first();
-    $this->actingAs($admin)->delete("/invoices/{$october->id}")->assertRedirect();
+    $this->actingAs($admin)->delete("/invoices/{$october->id}", ['confirm_wallet_debit' => true])->assertRedirect();
 
     $membership->refresh();
 
@@ -133,7 +133,7 @@ test('voiding the only invoice reads expired', function () {
     coveragePost($this, $admin, $student, $membership, ['2026-10']);
 
     $invoice = Invoice::where('membership_id', $membership->id)->first();
-    $this->actingAs($admin)->delete("/invoices/{$invoice->id}")->assertRedirect();
+    $this->actingAs($admin)->delete("/invoices/{$invoice->id}", ['confirm_wallet_debit' => true])->assertRedirect();
 
     expect($membership->fresh()->payment_status)->toBe('expired');
 });
@@ -179,7 +179,8 @@ test('a partial payment reads pending while it covers today', function () {
         ->and((int) $membership->is_active)->toBe(0);
 });
 
-test('an assurance-only history never reads paid', function () {    [, $student, $membership] = coverageMembership(300);
+test('an assurance-only history never reads paid', function () {
+    [, $student, $membership] = coverageMembership(300);
     $admin = User::factory()->create(['role' => 'admin']);
 
     coveragePost($this, $admin, $student, $membership, ['2026-10']);
@@ -216,7 +217,7 @@ test('voiding leaves the period on paid coverage, never on an unpaid survivor', 
 
     // Void September: the unpaid October remainder must not donate its period.
     $september = Invoice::where('membership_id', $membership->id)->orderBy('id')->first();
-    $this->actingAs($admin)->delete("/invoices/{$september->id}")->assertRedirect();
+    $this->actingAs($admin)->delete("/invoices/{$september->id}", ['confirm_wallet_debit' => true])->assertRedirect();
 
     $membership->refresh();
 

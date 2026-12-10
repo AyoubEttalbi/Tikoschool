@@ -133,13 +133,10 @@ test('a teacher is never paid more than their computed commission', function () 
     }
 });
 
-test('deleting an OLD multi-month invoice does not claw back the whole wallet', function () {
-    // The deadline rule: a full reversal is only allowed within REVERSAL_DEADLINE_DAYS of
-    // the PAYMENT. After that only the UNEARNED future months may be clawed back.
-    //
-    // Three months (past / current / future), reconciled so the teacher has been paid in
-    // full. That is what separates the two behaviours: the correct path reverses only the
-    // single future month, the buggy path reverses the entire paid-to-date balance.
+test('deleting an OLD multi-month invoice claws back everything it paid', function () {
+    // Dec 2026 rule: no claw-back deadline. Deleting an invoice paid 90 days ago takes
+    // back the whole paid-to-date commission, exactly like deleting it the same day.
+    // (Until then only the unearned future months came back after 7 days.)
     $lastMonth = now()->subMonth()->format('Y-m');
     $thisMonth = now()->format('Y-m');
     $nextMonth = now()->addMonth()->format('Y-m');
@@ -150,8 +147,7 @@ test('deleting an OLD multi-month invoice does not claw back the whole wallet', 
     $service->processInvoicePayment($invoice, validatedPayloadFor($invoice));
     $service->reconcilePaidMonthsForInvoice($invoice);
 
-    // Backdate the PAYMENT well past the window — that is what the rule measures now.
-    // billDate is included only to keep the "old invoice" shape the comment describes.
+    // Backdate the payment by 90 days: the age must not matter any more.
     $invoice->update(['billDate' => now()->subDays(90), 'last_payment_date' => now()->subDays(90)]);
     $invoice->refresh();
 
@@ -166,14 +162,8 @@ test('deleting an OLD multi-month invoice does not claw back the whole wallet', 
     $teacher->refresh();
     $reversed = $walletBefore - (float) $teacher->wallet;
 
-    // THE REGRESSION THIS GUARDS: now()->diffInDays($past) is NEGATIVE in Carbon 3, so
-    // `$daysSinceBilling <= 10` was always true and deleting ANY old invoice reversed the
-    // teacher's ENTIRE paid-to-date balance instead of only the unearned future months.
-    expect($reversed)->toBeLessThan(
-        $paidToTeacher,
-        'An invoice past the 10-day window reversed the full paid-to-date amount; '
-        .'the billing-date comparison is signed the wrong way round.'
-    );
+    expect($paidToTeacher)->toBeGreaterThan(0.0, 'Fixture is wrong — nothing was paid.')
+        ->and(round($reversed, 2))->toBe(round($paidToTeacher, 2), 'An old invoice must reverse in full.');
 });
 
 test('a wallet is never driven negative by a reversal', function () {

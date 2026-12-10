@@ -2,7 +2,6 @@
 
 use App\Models\Level;
 use App\Models\User;
-use App\Services\TeacherMembershipPaymentService;
 use App\Support\PaymentNotice;
 use Illuminate\Support\Carbon;
 use Tests\Support\PaymentScenario;
@@ -36,56 +35,111 @@ function admin(): User
     return User::factory()->create(['role' => 'admin']);
 }
 
-test('deleting a stale invoice puts a warning in the session for the dialog', function () {
+/*
+ * Deleting a paid invoice asks first — at ANY age (Dec 2026: the 7-day claw-back
+ * deadline is gone, so every delete takes the teachers' share back).
+ *
+ * The first request runs the delete inside a transaction, measures the wallets and
+ * rolls back: nothing is written. The dialog states exactly what confirming will do;
+ * only the confirmed request commits.
+ */
+
+/**
+ * An assistant who is genuinely allowed to touch this student.
+ *
+ * SchoolScope authorizes by school membership, so an assistant with no school link is
+ * refused before any of this is reached — and the test would pass for the wrong reason,
+ * proving only that the request 403s rather than that the notice is redacted.
+ */
+function assistantAtStudentSchool(PaymentScenario $s): User
+{
+    $email = 'assistante@example.com';
+    $user = User::factory()->create(['role' => 'assistant', 'email' => $email, 'name' => 'Assistante Test']);
+    $assistant = App\Models\Assistant::factory()->create(['email' => $email]);
+    $assistant->schools()->attach($s->student->schoolId);
+
+    return $user;
+}
+
+function paidInvoiceScenario(int $daysLater = 10): PaymentScenario
+{
     $s = PaymentScenario::make(['Math' => 50]);
     $s->bill(months: ['2026-08'], total: 1000, paid: 1000, billDate: '2026-08-01');
 
-    // Past the claw-back deadline: the teacher keeps 500 DH and somebody must be told.
-    Carbon::setTestNow(now()->copy()
-        ->addDays(TeacherMembershipPaymentService::REVERSAL_DEADLINE_DAYS + 3)
-        ->setTime(9, 0));
+    Carbon::setTestNow(now()->copy()->addDays($daysLater)->setTime(9, 0));
 
-    // Past the deadline the first request only asks; this is the confirmed one.
-    $this->actingAs(admin())
-        ->from('/students')
-        ->delete("/invoices/{$s->invoice->id}", ['confirm_keep_wallet' => true])
-        ->assertRedirect('/students')
-        ->assertSessionHas('payment_notice', function ($notice) {
-            return $notice['tone'] === 'warning'
-                && str_contains($notice['title'], 'action requise')
-                && $notice['details'] !== [];
-        });
+    return $s;
+}
 
-    expect($s->wallet('Math'))->toBe(500.0, 'The warning has to be true — the money really did stay.');
+/** The PUT the invoice form sends, for the scenario's invoice. */
+function invoiceEditPayload(PaymentScenario $s, float $paid): array
+{
+    return [
+        'membership_id' => $s->membership->id,
+        'student_id' => $s->student->id,
+        'months' => 1,
+        'selected_months' => ['2026-08'],
+        'billDate' => $s->invoice->billDate->format('Y-m-d'),
+        'totalAmount' => 1000,
+        'amountPaid' => $paid,
+        'rest' => 1000 - $paid,
+        'includePartialMonth' => false,
+    ];
+}
+
+test('the first delete of a paid invoice asks and writes nothing', function () {
+    $s = paidInvoiceScenario();
+    $ledgerBefore = App\Models\TeacherWalletEntry::count();
+
+    $this->actingAs(admin())->from('/students')->delete("/invoices/{$s->invoice->id}")->assertRedirect('/students');
+
+    expect(App\Models\Invoice::find($s->invoice->id))->not->toBeNull('Still there until confirmed.')
+        ->and($s->wallet('Math'))->toBe(500.0)
+        ->and(App\Models\TeacherWalletEntry::count())->toBe($ledgerBefore, 'Not even a rolled-back ledger row survives.')
+        ->and($s->record('Math')->is_active)->toBeTrue('A question must not deactivate the payout record.')
+        ->and(session('payment_notice')['title'])->toBe('Supprimer cette facture ?')
+        ->and(session('payment_notice')['tone'])->toBe('warning');
 });
 
-test('the notice names the teacher, the amount and why it was kept', function () {
-    $s = PaymentScenario::make(['Math' => 50]);
-    $s->bill(months: ['2026-08'], total: 1000, paid: 1000, billDate: '2026-08-01');
-
-    Carbon::setTestNow(now()->copy()
-        ->addDays(TeacherMembershipPaymentService::REVERSAL_DEADLINE_DAYS + 3)
-        ->setTime(9, 0));
+test('the dialog button resubmits the delete with the confirm flag', function () {
+    $s = paidInvoiceScenario();
 
     $this->actingAs(admin())->from('/students')->delete("/invoices/{$s->invoice->id}");
 
-    $notice = session('payment_notice');
-    $row = $notice['details'][0];
+    $action = session('payment_notice')['actions'][0];
 
-    expect($row['label'])->toContain($s->teachers['Math']->first_name)
-        ->and($row['label'])->toContain('Math')
-        ->and($row['value'])->toContain('500')
-        ->and($row['note'])->toContain('délai dépassé');
+    expect($action['method'])->toBe('delete')
+        ->and($action['url'])->toBe("/invoices/{$s->invoice->id}")
+        ->and($action['data'])->toBe(['confirm_wallet_debit' => true])
+        ->and($action['label'])->toContain('Supprimer');
 });
 
-test('a clean claw-back reports as a success, not a warning', function () {
-    $s = PaymentScenario::make(['Math' => 50]);
-    $s->bill(months: ['2026-08'], total: 1000, paid: 1000, billDate: '2026-08-10');
+test('confirming deletes the invoice and takes the money back, however old the payment', function (int $days) {
+    $s = paidInvoiceScenario($days);
 
-    $this->actingAs(admin())->from('/students')->delete("/invoices/{$s->invoice->id}");
+    $this->actingAs(admin())->from('/students')
+        ->delete("/invoices/{$s->invoice->id}", ['confirm_wallet_debit' => true])
+        ->assertSessionHas('payment_notice', fn ($notice) => $notice['tone'] === 'success');
 
-    expect(session('payment_notice')['tone'])->toBe('success')
+    expect(App\Models\Invoice::find($s->invoice->id))->toBeNull()
         ->and($s->wallet('Math'))->toBe(0.0);
+})->with([0, 8, 45, 200]);
+
+test('a confirmed delete is logged with who confirmed it and what it took', function () {
+    $s = paidInvoiceScenario();
+    $assistant = assistantAtStudentSchool($s);
+
+    $this->actingAs($assistant)->from('/students')
+        ->delete("/invoices/{$s->invoice->id}", ['confirm_wallet_debit' => true]);
+
+    $log = Spatie\Activitylog\Models\Activity::where('description', 'like', 'Retrait portefeuille confirmé%')->latest('id')->first();
+
+    expect($log)->not->toBeNull('Every confirmed debit leaves a trace.')
+        ->and($log->causer_id)->toBe($assistant->id)
+        ->and($log->properties['action'])->toBe('invoice.delete')
+        ->and($log->properties['confirmed_by_role'])->toBe('assistant')
+        ->and((float) $log->properties['debited'])->toBe(500.0)
+        ->and($log->properties['teachers'][0]['teacher_id'])->toBe($s->teachers['Math']->id);
 });
 
 test('deleting an invoice nobody was paid for opens no dialog at all', function () {
@@ -97,17 +151,13 @@ test('deleting an invoice nobody was paid for opens no dialog at all', function 
         ->from('/students')
         ->delete("/invoices/{$s->invoice->id}")
         ->assertSessionMissing('payment_notice');
+
+    expect(App\Models\Invoice::find($s->invoice->id))->toBeNull('Nothing to take back: deleted straight away.');
 });
 
-test('the notice is shared to the front end as flash.payment', function () {
+test('the question is shared to the front end as flash.payment', function () {
     // The hop that has broken before. Asserting the session alone would not catch it.
-    $s = PaymentScenario::make(['Math' => 50]);
-    $s->bill(months: ['2026-08'], total: 1000, paid: 1000, billDate: '2026-08-01');
-
-    Carbon::setTestNow(now()->copy()
-        ->addDays(TeacherMembershipPaymentService::REVERSAL_DEADLINE_DAYS + 3)
-        ->setTime(9, 0));
-
+    $s = paidInvoiceScenario();
     $user = admin();
 
     $this->actingAs($user)->from('/students')->delete("/invoices/{$s->invoice->id}");
@@ -118,6 +168,7 @@ test('the notice is shared to the front end as flash.payment', function () {
             ->where('flash.payment.tone', 'warning')
             ->has('flash.payment.messages')
             ->has('flash.payment.details', 1)
+            ->has('flash.payment.actions', 1)
         );
 });
 
@@ -126,10 +177,6 @@ test('every message the dialog will show is a complete French sentence', functio
     // is not a cosmetic issue — it is the whole message the user gets.
     $s = PaymentScenario::make(['Math' => 40, 'Physique' => 30]);
     $s->bill(months: ['2026-08'], total: 1000, paid: 1000, billDate: '2026-08-01');
-
-    Carbon::setTestNow(now()->copy()
-        ->addDays(TeacherMembershipPaymentService::REVERSAL_DEADLINE_DAYS + 1)
-        ->setTime(9, 0));
 
     $this->actingAs(admin())->from('/students')->delete("/invoices/{$s->invoice->id}");
 
@@ -144,140 +191,32 @@ test('every message the dialog will show is a complete French sentence', functio
 });
 
 /*
- * Deleting past the deadline asks first.
- *
- * Inside the window a delete is reversible in the sense that matters — the money comes back.
- * Past it, the invoice is gone and the teachers keep what they were paid whatever happens
- * next, so the first request must not act. It shows the consequence and offers the choice.
- */
-
-/**
- * An assistant who is genuinely allowed to touch this student.
- *
- * SchoolScope authorizes by school membership, so an assistant with no school link is
- * refused before any of this is reached — and the test would pass for the wrong reason,
- * proving only that the request 403s rather than that the notice is redacted.
- */
-function assistantAtStudentSchool(PaymentScenario $s): User
-{
-    $email = 'assistante@example.com';
-    $user = User::factory()->create(['role' => 'assistant', 'email' => $email]);
-    $assistant = App\Models\Assistant::factory()->create(['email' => $email]);
-    $assistant->schools()->attach($s->student->schoolId);
-
-    return $user;
-}
-
-function staleInvoiceScenario(): PaymentScenario
-{
-    $s = PaymentScenario::make(['Math' => 50]);
-    $s->bill(months: ['2026-08'], total: 1000, paid: 1000, billDate: '2026-08-01');
-
-    Carbon::setTestNow(now()->copy()
-        ->addDays(TeacherMembershipPaymentService::REVERSAL_DEADLINE_DAYS + 3)
-        ->setTime(9, 0));
-
-    return $s;
-}
-
-test('the first delete past the deadline does not delete anything', function () {
-    $s = staleInvoiceScenario();
-
-    $this->actingAs(admin())->from('/students')->delete("/invoices/{$s->invoice->id}");
-
-    expect(App\Models\Invoice::find($s->invoice->id))
-        ->not->toBeNull('The invoice must still be there until the warning is accepted.')
-        ->and($s->wallet('Math'))->toBe(500.0)
-        ->and(session('payment_notice')['title'])->toBe('Supprimer cette facture ?');
-});
-
-test('the dialog offers a second button that actually deletes', function () {
-    $s = staleInvoiceScenario();
-
-    $this->actingAs(admin())->from('/students')->delete("/invoices/{$s->invoice->id}");
-
-    $action = session('payment_notice')['actions'][0];
-
-    expect($action['method'])->toBe('delete')
-        ->and($action['url'])->toBe("/invoices/{$s->invoice->id}")
-        ->and($action['data'])->toBe(['confirm_keep_wallet' => true])
-        ->and($action['label'])->toContain('Supprimer');
-});
-
-test('confirming deletes the invoice and still leaves the wallet alone', function () {
-    $s = staleInvoiceScenario();
-
-    $this->actingAs(admin())
-        ->from('/students')
-        ->delete("/invoices/{$s->invoice->id}", ['confirm_keep_wallet' => true]);
-
-    expect(App\Models\Invoice::find($s->invoice->id))->toBeNull()
-        ->and($s->wallet('Math'))->toBe(500.0, 'Confirming must never claw the money back either.');
-});
-
-test('closing the dialog leaves the invoice exactly as it was', function () {
-    // "J'ai compris" sends nothing at all, so this is really a check that the first request
-    // was side-effect free — including the payout record, which must stay active.
-    $s = staleInvoiceScenario();
-
-    $this->actingAs(admin())->from('/students')->delete("/invoices/{$s->invoice->id}");
-
-    expect($s->record('Math')->is_active)->toBeTrue('The payout record must not be deactivated by a question.')
-        ->and($s->record('Math')->months_rest_not_paid_yet)->toBe([]);
-});
-
-test('inside the deadline there is no question — it just deletes and claws back', function () {
-    $s = PaymentScenario::make(['Math' => 50]);
-    $s->bill(months: ['2026-08'], total: 1000, paid: 1000, billDate: '2026-08-10');
-
-    $this->actingAs(admin())->from('/students')->delete("/invoices/{$s->invoice->id}");
-
-    expect(App\Models\Invoice::find($s->invoice->id))->toBeNull()
-        ->and($s->wallet('Math'))->toBe(0.0)
-        ->and(session('payment_notice')['actions'])->toBe([], 'Nothing to confirm.');
-});
-
-/*
  * Per-teacher amounts are payroll.
  *
- * An assistant needs to know the claw-back failed — that changes what they do next — but not
- * who earns how much, which appears on no other screen they can reach.
+ * The assistant must know WHOSE wallet a confirmation touches — they are the one
+ * responsible for pressing it — but never HOW MUCH anyone earns.
  */
 
-test('an assistant is told what happened but not who earns what', function () {
-    $s = staleInvoiceScenario();
+test('an assistant sees whose wallet is debited but never an amount', function () {
+    $s = paidInvoiceScenario();
     $assistant = assistantAtStudentSchool($s);
 
     $this->actingAs($assistant)->from('/students')->delete("/invoices/{$s->invoice->id}");
 
     $notice = session('payment_notice');
+    $text = implode(' ', $notice['messages']);
 
     expect($notice['details'])->toBe([], 'The per-teacher table is admin-only.')
-        // No "this is hidden from you" line either. It is not something an assistant can act
-        // on, and it only invites them to go asking for the figures.
         ->and($notice['admin_note'])->toBeNull()
-        ->and(implode(' ', $notice['messages']))
-        ->not->toContain($s->teachers['Math']->last_name)
-        ->and(implode(' ', $notice['messages']))
-        ->not->toContain('500', 'No amounts in the prose either.');
+        ->and($text)->toContain($s->teachers['Math']->last_name) // whose wallet is touched
+        ->and($text)->toContain('portefeuille')
+        ->and($text)->toContain(PaymentNotice::RESPONSIBILITY_LINE)
+        ->and($text)->not->toContain('500') // no amounts in the prose
+        ->and($text)->not->toContain('DH');
 });
 
-test('the assistant still learns the money could not be taken back', function () {
-    $s = staleInvoiceScenario();
-    $assistant = assistantAtStudentSchool($s);
-
-    $this->actingAs($assistant)->from('/students')->delete("/invoices/{$s->invoice->id}");
-
-    // Redaction must remove the payroll, not the warning.
-    $text = implode(' ', session('payment_notice')['messages']);
-
-    expect($text)->toContain('7 jours')
-        ->and($text)->toContain('gardent')
-        ->and($text)->toContain('portefeuille');
-});
-
-test('an admin still sees the full breakdown', function () {
-    $s = staleInvoiceScenario();
+test('an admin sees the amount per teacher and the balance it leaves', function () {
+    $s = paidInvoiceScenario();
 
     $this->actingAs(admin())->from('/students')->delete("/invoices/{$s->invoice->id}");
 
@@ -285,9 +224,67 @@ test('an admin still sees the full breakdown', function () {
 
     expect($notice['details'])->toHaveCount(1)
         ->and($notice['details'][0]['label'])->toContain($s->teachers['Math']->last_name)
-        ->and($notice['details'][0]['value'])->toContain('500')
+        ->and($notice['details'][0]['value'])->toContain('-500')
+        ->and($notice['details'][0]['note'])->toContain('Solde après')
+        ->and(implode(' ', $notice['messages']))->toContain('500,00 DH')
         // The note is addressed to the admin: these figures are theirs alone.
         ->and($notice['admin_note'])->toBe('Ce détail n\'est visible que par vous.');
+});
+
+test('a debt is announced before it is created', function () {
+    $s = paidInvoiceScenario();
+
+    // The teacher was paid out in cash: the wallet no longer holds the 500.
+    (new App\Services\TeacherWalletService)->debit($s->teachers['Math'], 500, App\Models\TeacherWalletEntry::REASON_PAYOUT, null, null, null, 'cash payout');
+
+    $this->actingAs(admin())->from('/students')->delete("/invoices/{$s->invoice->id}");
+
+    $notice = session('payment_notice');
+
+    expect(implode(' ', $notice['messages']))->toContain('négatif')
+        ->and($notice['details'][0]['note'])->toContain('(dette)')
+        ->and($s->wallet('Math'))->toBe(0.0, 'Asking moved nothing.');
+});
+
+/*
+ * Lowering an invoice asks too: the difference comes out of the teachers' wallets.
+ */
+
+test('lowering the amount paid asks first and writes nothing', function () {
+    $s = paidInvoiceScenario();
+
+    $this->actingAs(admin())->from('/students')
+        ->put("/invoices/{$s->invoice->id}", invoiceEditPayload($s, 400))
+        ->assertRedirect('/students');
+
+    $notice = session('payment_notice');
+
+    expect((float) $s->invoice->fresh()->amountPaid)->toBe(1000.0, 'Nothing saved before the confirmation.')
+        ->and($s->wallet('Math'))->toBe(500.0)
+        ->and($notice['title'])->toBe('Enregistrer cette modification ?')
+        ->and($notice['actions'][0]['method'])->toBe('put')
+        ->and($notice['actions'][0]['data']['confirm_wallet_debit'])->toBeTrue()
+        ->and((float) $notice['actions'][0]['data']['amountPaid'])->toBe(400.0, 'The button carries the edit back.');
+
+    // The button resubmits exactly what it carries.
+    $this->actingAs(admin())->from('/students')
+        ->put($notice['actions'][0]['url'], $notice['actions'][0]['data'])
+        ->assertSessionHasNoErrors();
+
+    expect((float) $s->invoice->fresh()->amountPaid)->toBe(400.0)
+        ->and($s->wallet('Math'))->toBe(200.0, 'The teacher keeps the share of what was actually paid.');
+});
+
+test('raising the amount paid never asks', function () {
+    $s = PaymentScenario::make(['Math' => 50]);
+    $s->bill(months: ['2026-08'], total: 1000, paid: 400, billDate: '2026-08-01');
+
+    $this->actingAs(admin())->from('/students')
+        ->put("/invoices/{$s->invoice->id}", invoiceEditPayload($s, 1000))
+        ->assertSessionMissing('payment_notice');
+
+    expect((float) $s->invoice->fresh()->amountPaid)->toBe(1000.0)
+        ->and($s->wallet('Math'))->toBe(500.0);
 });
 
 test('a rejected invoice explains every problem at once, not one per attempt', function () {

@@ -203,7 +203,8 @@ export default function PaymentNoticeDialog() {
                                 : `rounded-md px-4 py-2 text-sm font-medium text-white transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 ${tone.button}`
                         }
                     >
-                        J'ai compris
+                        {/* With a choice on screen, closing means "don't do it". */}
+                        {actions.length > 0 ? "Annuler" : "J'ai compris"}
                     </button>
 
                     {actions.map((action, index) => (

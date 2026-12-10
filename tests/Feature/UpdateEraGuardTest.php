@@ -284,6 +284,7 @@ test('an expired membership teacher swap still runs the money path', function ()
 
     $this->actingAs($admin)->put("/memberships/{$membership->id}", [
         'confirm_teachers_change' => true,
+        'change_mode' => TeacherMembershipPaymentService::CHANGE_CORRECTION,
         'payload' => [
             'student_id' => $student->id,
             'offer_id' => $offer->id,

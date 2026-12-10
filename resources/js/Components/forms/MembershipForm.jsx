@@ -217,7 +217,7 @@ const MembershipForm = ({
 
     // Handle membership deletion
     const handleDelete = () => {
-        if (confirm("Êtes-vous sûr de vouloir supprimer cette adhésion ? Les factures payées dont le délai est dépassé sont conservées comme historique et les enseignants gardent les montants déjà versés.")) {
+        if (confirm("Êtes-vous sûr de vouloir supprimer cette adhésion ? Si elle a des factures payées, supprimez d'abord ces factures (la reprise sur le portefeuille des enseignants vous sera demandée).")) {
             router.delete(`/memberships/${data.id}`, {
                 onSuccess: () => setOpen(false),
                 onError: (errors) => console.error("Delete failed:", errors),

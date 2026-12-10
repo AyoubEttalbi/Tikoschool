@@ -9,24 +9,15 @@ use Tests\Support\PaymentScenario;
 /*
  * SCENARIO SUITE 3 — deleting an invoice.
  *
- * THE RULE
+ * THE RULE (Dec 2026 — the 7-day claw-back deadline was removed)
  * --------
- * Deleting an invoice is always allowed. What is time-limited is the CLAW-BACK.
+ * Deleting an invoice takes back every dirham credited to its teachers, however long
+ * ago it was paid, and cancels the scheduled months that were never paid so the cron
+ * cannot pay them later. Money the teacher already received in cash is taken anyway,
+ * as a debt (negative wallet) that the next commissions absorb.
  *
- *   within REVERSAL_DEADLINE_DAYS of the billing date
- *       -> the invoice goes, and every dirham credited to the teachers for it is taken
- *          back out of their wallets.
- *
- *   after REVERSAL_DEADLINE_DAYS
- *       -> the invoice goes, but the teachers KEEP what they were already paid. The
- *          scheduled months that were never paid are cancelled, so the cron will not pay
- *          them later.
- *
- * In both cases the caller gets back a structured outcome naming each teacher, the amount,
- * and the reason — because "the invoice was deleted but Majid keeps his 240 DH" is
- * something the person clicking delete has to be told, not something to bury in a log.
- *
- * The deadline lives in ONE place, so these tests read it rather than hardcoding 7.
+ * The caller gets back a structured outcome naming each teacher and the amount, so the
+ * confirmation dialog and the log can say exactly what happened.
  */
 
 beforeEach(function () {
@@ -38,9 +29,7 @@ afterEach(function () {
     Carbon::setTestNow();
 });
 
-$deadline = fn () => TeacherMembershipPaymentService::REVERSAL_DEADLINE_DAYS;
-
-// ------------------------------------------------------------------ inside the deadline
+// ------------------------------------------------------------------------- the claw-back
 
 test('deleting the same day takes the money back', function () {
     $s = PaymentScenario::make(['Math' => 50]);
@@ -53,21 +42,22 @@ test('deleting the same day takes the money back', function () {
     expect($s->wallet('Math'))->toBe(0.0)
         ->and($outcome['reversed'])->toBeTrue()
         ->and($outcome['total_reversed'])->toBe(500.0)
-        ->and($outcome['within_deadline'])->toBeTrue();
+        ->and($outcome['debt'])->toBe(0.0);
 });
 
-test('deleting on the last allowed day still takes the money back', function () use ($deadline) {
+test('deleting long after the payment still takes all the money back', function (int $days) {
     $s = PaymentScenario::make(['Math' => 50]);
     $s->bill(months: ['2026-08'], total: 1000, paid: 1000, billDate: '2026-08-01');
 
-    // The boundary is inclusive: "if the 7 days are still running, you can remove it."
-    Carbon::setTestNow(Carbon::parse('2026-08-01')->addDays($deadline())->setTime(9, 0));
+    Carbon::setTestNow(now()->copy()->addDays($days)->setTime(9, 0));
 
     $outcome = $s->deleteInvoice();
 
-    expect($s->wallet('Math'))->toBe(0.0, 'Day '.$deadline().' is still inside the window.')
-        ->and($outcome['within_deadline'])->toBeTrue();
-});
+    expect($s->wallet('Math'))->toBe(0.0, "Day {$days}: there is no deadline any more.")
+        ->and($outcome['reversed'])->toBeTrue()
+        ->and($outcome['total_reversed'])->toBe(500.0)
+        ->and($outcome['blocked'])->toBe([]);
+})->with([7, 8, 30, 365]);
 
 test('a half-paid invoice only claws back the half that was actually credited', function () {
     $s = PaymentScenario::make(['Math' => 50]);
@@ -92,62 +82,16 @@ test('deleting an unpaid invoice reverses nothing and says so plainly', function
         ->and($outcome['reversed'])->toBeFalse();
 });
 
-// ----------------------------------------------------------------- outside the deadline
-
-test('after the deadline the teacher keeps the money and the caller is told why', function () use ($deadline) {
-    $s = PaymentScenario::make(['Math' => 50]);
-    $s->bill(months: ['2026-08'], total: 1000, paid: 1000, billDate: '2026-08-01');
-
-    // The window follows the PAYMENT (made "now", 2026-08-10), not the 1st-of-month
-    // billing anchor.
-    Carbon::setTestNow(now()->copy()->addDays($deadline() + 1)->setTime(9, 0));
-
-    $outcome = $s->deleteInvoice();
-
-    expect($s->wallet('Math'))->toBe(500.0, 'Past the deadline the credit stands.')
-        ->and($outcome['within_deadline'])->toBeFalse()
-        ->and($outcome['reversed'])->toBeFalse()
-        ->and($outcome['blocked'])->toHaveCount(1)
-        ->and($outcome['blocked'][0]['amount'])->toBe(500.0)
-        ->and($outcome['blocked'][0]['reason'])->toBe('deadline_passed')
-        ->and($outcome['blocked'][0]['teacher_name'])->not->toBeEmpty()
-        ->and($outcome['messages'][0])->toContain((string) $deadline());
-});
-
-test('an invoice billed in advance is comfortably inside the window', function () {
-    // The window follows the PAYMENT, not the bill: this invoice is paid today for a
-    // period starting on the 20th, so the payment is zero days old and the claw-back
-    // must be allowed. (There is no null-billDate case to test: invoices.billDate is
-    // NOT NULL, so the null branch in reverseInvoicePayments() is unreachable
-    // defensive code.)
+test('an invoice billed in advance is cancelled before its month ever pays', function () {
+    // Paid in August for September: nothing has been credited yet, so nothing comes
+    // back — but the queued September must never be paid by the cron afterwards.
     $s = PaymentScenario::make(['Math' => 50]);
     $s->bill(months: ['2026-09'], total: 1000, paid: 1000, billDate: '2026-09-20');
 
-    $outcome = $s->deleteInvoice();
+    $s->deleteInvoice();
+    (new TeacherMembershipPaymentService)->processMonthlyPayments('2026-09');
 
-    expect($outcome['days_since_payment'])->toBe(0)
-        ->and($outcome['within_deadline'])->toBeTrue()
-        ->and($s->wallet('Math'))->toBe(0.0);
-});
-
-test('the window counts from the payment, not the billing anchor', function () use ($deadline) {
-    /*
-     * The reported bug, exactly. A pupil pays on the 12th for a month billed on the
-     * 1st; the invoice is deleted the same day. Measuring from billDate read "11
-     * days since billing" the moment the money landed — every deletion was already
-     * past the deadline and no wallet was ever corrected.
-     */
-    $s = PaymentScenario::make(['Math' => 50]);
-    $s->bill(months: ['2026-08'], total: 1000, paid: 1000, billDate: '2026-08-01');
-
-    Carbon::setTestNow(Carbon::parse('2026-08-01')->addDays(12)->setTime(9, 0));
-
-    $outcome = $s->deleteInvoice();
-
-    expect($outcome['days_since_payment'])->toBeLessThanOrEqual($deadline())
-        ->and($outcome['within_deadline'])->toBeTrue()
-        ->and($outcome['reversed'])->toBeTrue()
-        ->and($s->wallet('Math'))->toBe(0.0);
+    expect($s->wallet('Math'))->toBe(0.0);
 });
 
 // ------------------------------------------------------------------------- multi-month
@@ -184,25 +128,23 @@ test('a multi-month invoice deleted early after the cron has run claws back all 
         ->and($outcome['total_reversed'])->toBe($walletBefore);
 });
 
-test('a multi-month invoice deleted late keeps paid months and cancels the unpaid ones', function () use ($deadline) {
+test('a multi-month invoice deleted weeks later takes back the paid months and cancels the rest', function () {
     $s = PaymentScenario::make(['Math' => 30]);
     $s->bill(months: ['2026-08', '2026-09', '2026-10'], total: 3000, paid: 3000, billDate: '2026-08-01');
 
-    $creditedSoFar = $s->wallet('Math');
-    expect($creditedSoFar)->toBe(300.0);
+    expect($s->wallet('Math'))->toBe(300.0);
 
-    // Past the window of the PAYMENT ("now" = 2026-08-10), not of the bill anchor.
-    Carbon::setTestNow(now()->copy()->addDays($deadline() + 1)->setTime(9, 0));
+    Carbon::setTestNow(now()->copy()->addDays(20)->setTime(9, 0));
     $outcome = $s->deleteInvoice();
 
-    expect($s->wallet('Math'))->toBe($creditedSoFar, 'What was already paid stays paid.')
-        ->and($outcome['within_deadline'])->toBeFalse();
+    expect($s->wallet('Math'))->toBe(0.0, 'August comes back too: there is no deadline.')
+        ->and($outcome['total_reversed'])->toBe(300.0);
 
     // The crucial half: the cancelled months must never be paid afterwards.
     (new TeacherMembershipPaymentService)->processMonthlyPayments('2026-09');
     (new TeacherMembershipPaymentService)->processMonthlyPayments('2026-10');
 
-    expect($s->wallet('Math'))->toBe($creditedSoFar, 'A deleted invoice must not keep paying out month after month.');
+    expect($s->wallet('Math'))->toBe(0.0, 'A deleted invoice must not keep paying out month after month.');
 });
 
 // ------------------------------------------------------------------------ safety rails
@@ -219,7 +161,7 @@ test('deleting the same invoice twice never debits twice', function () {
         ->and($s->ledgerTotal('Math'))->toBe(0.0, 'A second reversal must not push the ledger negative.');
 });
 
-test('a reversal can never drive a wallet below zero', function () {
+test('a reversal on a wallet already paid out in cash records a debt', function () {
     $s = PaymentScenario::make(['Math' => 50]);
     $s->bill(months: ['2026-08'], total: 1000, paid: 1000, billDate: '2026-08-10');
 
@@ -237,10 +179,26 @@ test('a reversal can never drive a wallet below zero', function () {
 
     $outcome = $s->deleteInvoice();
 
-    expect($s->wallet('Math'))
-        ->toBe(0.0, 'A negative wallet permanently blocks future payouts — it must be impossible.')
-        ->and($outcome['blocked'])
-        ->not->toBeEmpty('The clerk must be told the claw-back could not be taken.');
+    // Dec 2026 (client decision): the money is taken anyway, as a debt the teacher's
+    // next commissions absorb. It used to clamp at zero and leave the 500 behind.
+    expect($s->wallet('Math'))->toBe(-500.0)
+        ->and($outcome['debt'])->toBe(500.0)
+        ->and($outcome['blocked'])->toBe([])
+        ->and($s->ledgerTotal('Math'))->toBe(-500.0, 'The ledger agrees with the wallet.');
+});
+
+test('the debt is absorbed by the next commission', function () {
+    $s = PaymentScenario::make(['Math' => 50]);
+    $s->bill(months: ['2026-08'], total: 1000, paid: 1000, billDate: '2026-08-10');
+
+    (new App\Services\TeacherWalletService)->debit($s->teachers['Math'], 500, TeacherWalletEntry::REASON_ADJUSTMENT, null, null, null, 'cash payout');
+    $s->deleteInvoice();
+    expect($s->wallet('Math'))->toBe(-500.0);
+
+    // The student is billed again (another month): the new commission pays the debt first.
+    $s->bill(months: ['2026-08'], total: 1000, paid: 1000, billDate: '2026-08-10');
+
+    expect($s->wallet('Math'))->toBe(0.0);
 });
 
 test('both subjects are reversed when one teacher teaches two on the same membership', function () {
@@ -261,14 +219,15 @@ test('both subjects are reversed when one teacher teaches two on the same member
         ->and($outcome['total_reversed'])->toBe(600.0, 'Both subject records must be reversed, not just the first.');
 });
 
-test('the outcome names every affected teacher so the UI can list them', function () use ($deadline) {
+test('the outcome names every affected teacher so the UI can list them', function () {
     $s = PaymentScenario::make(['Math' => 40, 'Physique' => 20]);
     $s->bill(months: ['2026-08'], total: 1000, paid: 1000, billDate: '2026-08-01');
 
-    Carbon::setTestNow(now()->copy()->addDays($deadline() + 1)->setTime(9, 0));
+    Carbon::setTestNow(now()->copy()->addDays(40)->setTime(9, 0));
     $outcome = $s->deleteInvoice();
 
-    expect($outcome['blocked'])->toHaveCount(2)
-        ->and(array_sum(array_column($outcome['blocked'], 'amount')))->toBe(600.0)
-        ->and(array_column($outcome['blocked'], 'subject'))->toEqualCanonicalizing(['Math', 'Physique']);
+    expect($outcome['applied'])->toHaveCount(2)
+        ->and(array_sum(array_column($outcome['applied'], 'amount')))->toBe(600.0)
+        ->and(array_column($outcome['applied'], 'subject'))->toEqualCanonicalizing(['Math', 'Physique'])
+        ->and(array_column($outcome['applied'], 'teacher_name'))->each->not->toBeEmpty();
 });

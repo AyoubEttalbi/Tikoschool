@@ -81,10 +81,11 @@ function statementSwapFixture(): array
     return compact('school', 'admin', 'kept', 'removed', 'replacement', 'student', 'offer', 'membership', 'invoice');
 }
 
-function statementChangeTeachers($test, array $f, array $teachers, ?Offer $offer = null): void
+function statementChangeTeachers($test, array $f, array $teachers, ?Offer $offer = null, string $mode = TeacherMembershipPaymentService::CHANGE_FROM_NOW): void
 {
     $test->actingAs($f['admin'])->put("/memberships/{$f['membership']->id}", [
         'confirm_teachers_change' => true,
+        'change_mode' => $mode,
         'payload' => [
             'student_id' => $f['student']->id,
             'offer_id' => ($offer ?? $f['offer'])->id,
@@ -203,25 +204,23 @@ test('an invoice deleted inside the window shows nothing earned', function () {
     expectLedgerTruth($this);
 });
 
-test('an invoice deleted past the window keeps its money, labelled as kept', function () {
+test('an invoice deleted weeks after payment is reversed like a fresh one: nothing kept, nothing shown', function () {
+    // Dec 2026: no claw-back deadline. This used to keep the 60 (KEPT_DELETED).
     Carbon::setTestNow('2026-09-02 10:00:00');
     $s = PaymentScenario::make(['Math' => 20]);
     $s->bill(months: ['2026-09'], total: 300, paid: 300, billDate: '2026-09-01');
     Carbon::setTestNow('2026-10-20 10:00:00');
     $s->deleteInvoice();
 
-    $rows = statementRows($s->teachers['Math']);
-
-    expect($s->wallet('Math'))->toBe(60.0)
-        ->and($rows->pluck('status')->unique()->values()->all())->toBe([TeacherEarnings::KEPT_DELETED])
-        ->and($rows->sum('teacher_amount'))->toBe(60.0);
+    expect($s->wallet('Math'))->toBe(0.0)
+        ->and(statementRows($s->teachers['Math']))->toBeEmpty();
 
     expectLedgerTruth($this);
 });
 
 // ---- Teacher and subject changes --------------------------------------------
 
-test('a swap on a finished invoice past the window: the removed teacher keeps the month, labelled as kept', function () {
+test('a "from this month" swap leaves a finished invoice with the teacher who taught it', function () {
     Carbon::setTestNow('2026-09-03 10:00:00');
     $f = statementSwapFixture();
 
@@ -229,14 +228,35 @@ test('a swap on a finished invoice past the window: the removed teacher keeps th
     statementChangeTeachers($this, $f, [
         ['teacherId' => $f['kept']->id, 'subject' => 'Math', 'amount' => 60],
         ['teacherId' => $f['replacement']->id, 'subject' => 'PC', 'amount' => 60],
-    ]);
+    ], null, TeacherMembershipPaymentService::CHANGE_FROM_NOW);
 
     $removedRows = statementRows($f['removed']);
 
+    // The September record is left untouched (still active): September reads as
+    // simply paid to the teacher who taught it.
     expect(round((float) $f['removed']->fresh()->wallet, 2))->toBe(60.0)
-        ->and($removedRows->pluck('status')->unique()->values()->all())->toBe([TeacherEarnings::KEPT_REMOVED])
+        ->and($removedRows->pluck('status')->unique()->values()->all())->toBe([TeacherEarnings::PAID])
         ->and($removedRows->sum('teacher_amount'))->toBe(60.0)
         ->and(statementRows($f['replacement']))->toBeEmpty();
+
+    expectLedgerTruth($this);
+});
+
+test('a correction swap moves a finished invoice to the right teacher', function () {
+    Carbon::setTestNow('2026-09-03 10:00:00');
+    $f = statementSwapFixture();
+
+    Carbon::setTestNow('2026-10-20 10:00:00');
+    statementChangeTeachers($this, $f, [
+        ['teacherId' => $f['kept']->id, 'subject' => 'Math', 'amount' => 60],
+        ['teacherId' => $f['replacement']->id, 'subject' => 'PC', 'amount' => 60],
+    ], null, TeacherMembershipPaymentService::CHANGE_CORRECTION);
+
+    expect(round((float) $f['removed']->fresh()->wallet, 2))->toBe(0.0, 'The wrong teacher gives September back.')
+        ->and(statementRows($f['removed']))->toBeEmpty()
+        ->and(round((float) $f['replacement']->fresh()->wallet, 2))->toBe(60.0, 'The right teacher is paid for September.')
+        ->and(statementRows($f['replacement'])->sum('teacher_amount'))->toBe(60.0)
+        ->and(round((float) $f['kept']->fresh()->wallet, 2))->toBe(60.0, 'The kept teacher nets to zero.');
 
     expectLedgerTruth($this);
 });

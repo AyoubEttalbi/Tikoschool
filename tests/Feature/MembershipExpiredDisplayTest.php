@@ -202,6 +202,7 @@ test('the create payload lists only renewable expired memberships', function () 
         'amountPaid' => 150,
         'rest' => 150,
         'includePartialMonth' => false,
+        'confirm_wallet_debit' => true, // lowering amountPaid asks first
     ])->assertRedirect();
     expiredExpire($owing->fresh());
 
@@ -218,7 +219,8 @@ test('the create payload lists only renewable expired memberships', function () 
         ->and($ids)->not->toContain($junk->id);
 });
 
-test('an expired partial-money member is unpaid, never partiel', function () {    [, $student, $membership] = expiredScenario(300);
+test('an expired partial-money member is unpaid, never partiel', function () {
+    [, $student, $membership] = expiredScenario(300);
     $admin = User::factory()->create(['role' => 'admin']);
 
     expiredPostInvoice($this, $admin, $student, $membership, '2026-09');

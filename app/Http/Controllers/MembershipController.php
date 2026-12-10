@@ -297,7 +297,7 @@ class MembershipController extends Controller
             // Capture old data before update
             $oldData = $membership->toArray();
 
-            $paymentService = new \App\Services\TeacherMembershipPaymentService;
+            $paymentService = new TeacherMembershipPaymentService;
             $teachersChanged = self::membershipTeachersChanged($membership, $validated);
 
             // Paid-money gate, keyed on invoices — never on payment_status. The
@@ -315,132 +315,80 @@ class MembershipController extends Controller
                 })
                 ->exists();
 
-            // Reverse the teacher wallet credits before re-pointing the membership.
-            //
-            // reverseInvoicePayments() debits the wallet through TeacherWalletService and
-            // deactivates the record itself, so this both moves the money and does what
-            // the old code did. It throws on failure (see reverseTeacherPayment), which
-            // rolls back the surrounding transaction rather than committing a half-update.
-            // Merged across every invoice on the membership, so reassigning the teachers of a
-            // membership carrying several invoices produces one dialog listing all of them
-            // rather than one per invoice — or, as before, none at all.
-            $reversal = [
-                'reversed' => false, 'total_reversed' => 0.0, 'deadline_days' => \App\Services\TeacherMembershipPaymentService::REVERSAL_DEADLINE_DAYS,
-                'days_since_payment' => null, 'within_deadline' => true, 'applied' => [], 'blocked' => [], 'skipped' => [], 'messages' => [],
-            ];
-            $blockedInvoiceIds = [];
+            $reversal = TeacherMembershipPaymentService::emptyReversalOutcome();
+            $mode = $request->input('change_mode');
+            $moneyPath = $teachersChanged && $hasPaidMoney;
 
-            if ($teachersChanged && $hasPaidMoney) {
-                // Preview first: this request writes NOTHING. When it would move
-                // money, the dialog resubmits the same payload with the confirm
-                // flag to execute. Step 0 of the guard: edits that change no
-                // teacher, offer or student skip the money path entirely — even a
-                // typo fix used to reverse and re-credit every invoice.
-                if (! $confirmed) {
-                    $preview = $paymentService->previewMembershipTeacherChange($membership, $validated['teachers'], $offer);
+            // A confirm without a valid mode is treated as unconfirmed: the choice
+            // dialog is shown again rather than guessing which kind of change it is.
+            $confirmed = $confirmed && in_array($mode, TeacherMembershipPaymentService::changeModes(), true);
 
-                    DB::rollBack();
+            if ($moneyPath && ! $confirmed) {
+                // Step 1 — ask. Both kinds of change (correction / from this month)
+                // are RUN for real inside savepoints, measured on the ledger and
+                // rolled back, so the dialog states exactly what each button will do.
+                // Step 0 of the guard: edits that change no teacher, offer or student
+                // never get here — even a typo fix used to reverse and re-credit
+                // every invoice.
+                $impacts = [];
 
-                    if (self::previewMovesMoney($preview)) {
-                        return redirect()->back()->with('payment_notice', \App\Support\PaymentNotice::confirmMembershipChange(
-                            $preview,
-                            $membership->id,
-                            [
-                                'student_id' => $validated['student_id'],
-                                'offer_id' => $validated['offer_id'],
-                                'teachers' => array_values($validated['teachers']),
-                            ]
-                        )->toArray())->withInput();
-                    }
-
-                    // Nothing would move (no invoices, or nothing paid yet): fall
-                    // through to the plain save below, no dialog.
-                    DB::beginTransaction();
-                } else {
-                    // Removed teachers give their money back on every invoice — past
-                    // the window too, as a debt if already paid out — because the
-                    // replacement is paid for the same months (Nov 2026 rule).
-                    $recoverKeys = \App\Services\TeacherMembershipPaymentService::removedTeacherKeys(
-                        is_array($membership->teachers) ? $membership->teachers : [],
-                        $validated['teachers']
+                foreach (TeacherMembershipPaymentService::changeModes() as $candidate) {
+                    $impacts[$candidate] = \App\Support\WalletImpact::simulate(
+                        fn () => $this->applyMembershipChange(
+                            Membership::withTrashed()->findOrFail($membership->id),
+                            $validated,
+                            $candidate,
+                            new TeacherMembershipPaymentService
+                        )
                     );
-
-                    foreach ($membership->invoices()->get() as $invoice) {
-                        // $clearQueue = false: the queue describes the schedule, not the
-                        // money. Wiping it here strands kept teachers' future months
-                        // with no error anywhere; reprocess rebuilds from the preserved
-                        // queue instead. Destroy (invoice gone) still clears.
-                        $outcome = $paymentService->reverseInvoicePayments(
-                            $invoice,
-                            null,
-                            false,
-                            \App\Services\TeacherMembershipPaymentService::recoverKeysFor($invoice, $recoverKeys)
-                        );
-
-                        $reversal['applied'] = array_merge($reversal['applied'], $outcome['applied']);
-                        $reversal['blocked'] = array_merge($reversal['blocked'], $outcome['blocked']);
-                        // Carried for telemetry (and the skipped-aware dialog): skipped
-                        // rows are already healed to zero, so reprocessing below is
-                        // safe and they stay out of $blockedInvoiceIds on purpose.
-                        $reversal['skipped'] = array_merge($reversal['skipped'], $outcome['skipped'] ?? []);
-                        $reversal['messages'] = array_merge($reversal['messages'], $outcome['messages']);
-                        $reversal['total_reversed'] += $outcome['total_reversed'];
-                        $reversal['within_deadline'] = $reversal['within_deadline'] && $outcome['within_deadline'];
-
-                        // A fully blocked reversal moved no money (past the deadline,
-                        // empty wallet): there is nothing to heal, so this invoice is
-                        // excluded from the reprocessing below and keeps its current
-                        // state. A PARTIALLY applied reversal (wallet_insufficient with
-                        // applied > 0) still reprocesses: what was taken is restored,
-                        // the unrecovered remainder stays flagged in the notice.
-                        if (($outcome['applied'] ?? []) === [] && $outcome['blocked'] !== []) {
-                            $blockedInvoiceIds[] = $invoice->id;
-                        }
-                    }
-
-                    $reversal['total_reversed'] = round($reversal['total_reversed'], 2);
-                    $reversal['reversed'] = $reversal['total_reversed'] > 0;
-                    $reversal['messages'] = array_values(array_unique($reversal['messages']));
-
-                    // Anything left active belongs to an invoice that no longer exists;
-                    // reverseInvoicePayments() cannot reach it, and leaving it active would
-                    // double-count on the next payout run.
-                    \App\Models\TeacherMembershipPayment::where('membership_id', $membership->id)
-                        ->where('is_active', true)
-                        ->update(['is_active' => false]);
                 }
+
+                DB::rollBack();
+
+                $movesMoney = array_filter($impacts, fn ($impact) => \App\Support\WalletImpact::movesMoney($impact)) !== [];
+
+                if ($movesMoney) {
+                    return redirect()->back()->with('payment_notice', \App\Support\PaymentNotice::chooseMembershipChange(
+                        $impacts,
+                        $membership->id,
+                        [
+                            'student_id' => $validated['student_id'],
+                            'offer_id' => $validated['offer_id'],
+                            'teachers' => array_values($validated['teachers']),
+                        ]
+                    )->toArray())->withInput();
+                }
+
+                // Nothing would move (no invoices, or nothing paid yet): fall
+                // through to the plain save below, no dialog.
+                DB::beginTransaction();
+                $moneyPath = false;
             }
 
-            // Update the membership with new data
-            $membership->update([
-                'student_id' => $validated['student_id'],
-                'offer_id' => $validated['offer_id'],
-                'teachers' => $validated['teachers'],
-            ]);
+            if ($moneyPath) {
+                // Step 2 — the confirmed change, in the chosen mode, inside the
+                // surrounding transaction: a failure rolls the whole edit back
+                // rather than committing re-pointed teachers with taken money.
+                $impact = \App\Support\WalletImpact::measure(
+                    fn () => $this->applyMembershipChange($membership, $validated, $mode, $paymentService),
+                    $reversal
+                );
 
-            // Heal what the reversal above took: reprocess every cleanly reversed
-            // invoice against the NEW teacher list. Kept teachers are reactivated and
-            // re-credited through the normal delta, added teachers get fresh records,
-            // removed teachers stay dead. Without this, kept teachers stay short
-            // until someone re-saves each invoice — or forever.
-            // Confirmed path only: the preview request reversed nothing, so there is
-            // nothing to heal. Inside the surrounding transaction: a failure rolls
-            // the whole edit back rather than committing pointed teachers with
-            // taken money.
-            if ($teachersChanged && $hasPaidMoney && $confirmed) {
-                $reprocess = $paymentService->reprocessMembershipInvoices($membership, $blockedInvoiceIds);
-
-                if (! ($reprocess['success'] ?? false)) {
-                    throw new \RuntimeException(
-                        'Le recalcul des paiements enseignants a échoué après la mise à jour. Aucune modification n\'a été enregistrée.'
-                    );
-                }
+                \App\Support\WalletImpact::logConfirmation($membership, $impact, 'membership.update', $mode);
 
                 Log::info('Membership teacher change confirmed and executed', [
                     'membership_id' => $membership->id,
                     'confirmed_by' => auth()->id(),
-                    'total_reversed' => $reversal['total_reversed'],
-                    'reprocessed' => $reprocess['reprocessed'] ?? 0,
+                    'mode' => $mode,
+                    'total_reversed' => $reversal['total_reversed'] ?? 0,
+                    'debited' => $impact['debited'],
+                    'credited' => $impact['credited'],
+                ]);
+            } else {
+                $membership->update([
+                    'student_id' => $validated['student_id'],
+                    'offer_id' => $validated['offer_id'],
+                    'teachers' => $validated['teachers'],
                 ]);
             }
 
@@ -451,15 +399,19 @@ class MembershipController extends Controller
 
             // A confirmed swap reversed AND re-credited wallets; the plain text says
             // so, or the post-save "repris" dialog reads as money taken and kept.
-            $feedback = ($teachersChanged && $hasPaidMoney && $confirmed)
+            $feedback = $moneyPath
                 ? 'Adhésion mise à jour. Les portefeuilles des enseignants ont été recalculés.'
                 : 'Adhésion mise à jour.';
 
             $redirect = redirect()->back()->with('success', $feedback);
 
-            // Reassigning teachers moves money out of the previous teacher's wallet. Whoever
-            // pressed save has to see that, and see what could not be taken back.
-            $notice = \App\Support\PaymentNotice::fromReversal($reversal);
+            // The amounts were shown and confirmed before saving; what still needs a
+            // dialog afterwards is what needs a human: money left on inactive rows,
+            // or a debt recorded on a wallet that no longer held the money.
+            $needsAttention = ($reversal['blocked'] ?? []) !== [] || ($reversal['debt'] ?? 0) > 0;
+            $notice = $needsAttention
+                ? \App\Support\PaymentNotice::fromReversal($reversal, 'Adhésion mise à jour — à vérifier')
+                : null;
 
             return $notice
                 ? $redirect->with('payment_notice', $notice->toArray())
@@ -483,22 +435,22 @@ class MembershipController extends Controller
         $membership = Membership::withTrashed()->with('student')->findOrFail($id);
         $this->authorizeMembership($membership);
 
-        // Deleting twice must not tombstone twice: the paid invoices are
-        // deliberately kept, so a second DELETE would re-run the settled path
-        // with zero active rows and write a duplicate trace.
+        // Deleting twice must not log twice.
         if ($membership->trashed()) {
             return redirect()->back()->withErrors(['error' => 'Adhésion déjà supprimée.']);
         }
 
-        // Two tiers. FRESH money (a paid invoice inside the reversal window) keeps
-        // the hard block below: deactivating the payout records WITHOUT reversing
-        // the wallets and then deleting the invoice afterwards finds no ACTIVE
-        // record left to reverse, so the claw-back silently never happens. Void
-        // each invoice through its own preview + confirm first; deleting the
-        // emptied membership stays one click. SETTLED money (every paid invoice
-        // past the window) deletes freely instead — the teachers earned it long
-        // ago, so destroy() freezes their rows, writes no ledger row, and keeps
-        // the paid invoices as history.
+        // A membership still holding teacher money is never deleted directly:
+        // deactivating the payout records WITHOUT reversing the wallets and then
+        // deleting the invoice afterwards finds no ACTIVE record left to reverse,
+        // so the claw-back silently never happens. Each paid invoice is deleted
+        // first — through its own confirmation, which takes the teachers' share
+        // back — and deleting the emptied membership stays one click.
+        //
+        // (Until Dec 2026, invoices past the 7-day window took a "settled" path
+        // here that froze the rows and let the teachers keep the money. With no
+        // deadline any more, there is no settled money: every paid invoice
+        // reverses on delete.)
         $block = $this->membershipDeleteBlock($membership, false);
 
         if ($block !== null) {
@@ -518,38 +470,6 @@ class MembershipController extends Controller
                 DB::rollBack();
 
                 return redirect()->back()->with('payment_notice', $block);
-            }
-
-            // Settled path: every paid invoice is past the reversal window, so the
-            // teachers keep what they earned long ago. Freeze their rows WITHOUT
-            // moving any wallet, tombstone the kept amounts, keep the paid
-            // invoices as financial history.
-            $settled = $this->settledDeleteContext($membership);
-
-            if ($settled !== null) {
-                $settled['rows'] = (new TeacherMembershipPaymentService)->settleMembershipPayouts($membership);
-                $settled['kept_total'] = round(array_sum(array_column($settled['rows'], 'kept')), 2);
-
-                $this->logActivity('deleted', $membership, $membership->toArray(), null, ['settled_delete' => [
-                    'membership_id' => $membership->id,
-                    'deadline_days' => TeacherMembershipPaymentService::REVERSAL_DEADLINE_DAYS,
-                    'invoices' => $settled['invoices'],
-                    'rows_kept' => array_map(fn ($row) => [
-                        'record_id' => $row['record_id'],
-                        'teacher_id' => $row['teacher_id'],
-                        'invoice_id' => $row['invoice_id'],
-                        'kept' => $row['kept'],
-                    ], $settled['rows']),
-                ]]);
-
-                // Delete the membership
-                $membership->delete();
-
-                DB::commit();
-
-                return redirect()->back()
-                    ->with('success', 'Adhésion supprimée.')
-                    ->with('payment_notice', \App\Support\PaymentNotice::fromSettledMembershipDelete($settled)->toArray());
             }
 
             // Log the activity before deletion
@@ -576,44 +496,6 @@ class MembershipController extends Controller
 
             return redirect()->back()->withErrors(['error' => 'An error occurred while deleting the membership.']);
         }
-    }
-
-    /**
-     * Paid-money summary for a delete the block just let through, or null when the
-     * membership holds nothing at all.
-     *
-     * Called inside the destroy transaction right after the locked re-check, so
-     * everything listed here is settled by construction — the block would have
-     * stopped on anything fresh.
-     *
-     * @return array{deadline_days: int, invoices: array<int, array{id: int, amount_paid: float, days_since_payment: int|null}>}|null
-     */
-    private function settledDeleteContext(Membership $membership): ?array
-    {
-        $invoices = $membership->invoices()->lockForUpdate()->get()
-            ->filter(fn ($invoice) => round((float) ($invoice->amountPaid ?? 0), 2) > 0)
-            ->map(fn ($invoice) => [
-                'id' => $invoice->id,
-                'amount_paid' => round((float) $invoice->amountPaid, 2),
-                'days_since_payment' => TeacherMembershipPaymentService::reversalDeadlineState($invoice)[0],
-            ])
-            ->values()
-            ->all();
-
-        $hasPaidRows = \App\Models\TeacherMembershipPayment::where('membership_id', $membership->id)
-            ->where('is_active', true)
-            ->lockForUpdate()
-            ->get()
-            ->contains(fn ($record) => round((float) ($record->total_paid_to_teacher ?? 0), 2) > 0);
-
-        if ($invoices === [] && ! $hasPaidRows) {
-            return null;
-        }
-
-        return [
-            'deadline_days' => TeacherMembershipPaymentService::REVERSAL_DEADLINE_DAYS,
-            'invoices' => $invoices,
-        ];
     }
 
     /**
@@ -658,30 +540,21 @@ class MembershipController extends Controller
             ->filter(fn ($invoice) => round((float) ($invoice->amountPaid ?? 0), 2) > 0)
             ->values();
 
-        // Settled path: every paid invoice is past the reversal window AND every
-        // paid row sits on one of those settled invoices. No money can still move,
-        // so the delete may proceed — destroy() freezes the rows without touching
-        // the wallets. Anything else (a fresh invoice, a stranded row on a trashed
-        // invoice, a row on an edited-down zero invoice) keeps the hard block.
-        $settledInvoiceIds = $livePaidInvoices
-            ->filter(fn ($invoice) => TeacherMembershipPaymentService::isInvoiceSettled($invoice))
-            ->map(fn ($invoice) => (int) $invoice->id)
-            ->all();
-
-        $unsettled = $paidRows->reject(fn ($record) => in_array((int) $record->invoice_id, $settledInvoiceIds, true));
-
-        if (count($settledInvoiceIds) === $livePaidInvoices->count() && $unsettled->isEmpty()) {
+        // Nothing paid anywhere: the delete may proceed. Anything else (a paid
+        // invoice, a stranded row on a trashed invoice, a row on an edited-down
+        // zero invoice) keeps the hard block.
+        if ($livePaidInvoices->isEmpty() && $paidRows->isEmpty()) {
             return null;
         }
 
         $details = $livePaidInvoices->map(fn ($invoice) => [
             'label' => 'Facture n°'.$invoice->id,
             'value' => number_format((float) $invoice->amountPaid, 2, ',', ' ').' DH payés',
-            'note' => 'À annuler d’abord',
+            'note' => 'À supprimer d’abord',
         ])->all();
 
         $messages = $livePaidInvoices->isNotEmpty()
-            ? ['Cette adhésion porte '.$livePaidInvoices->count().' facture(s) payée(s). Annulez chaque facture d’abord (le remboursement des enseignants sera proposé à ce moment-là), puis supprimez l’adhésion.']
+            ? ['Cette adhésion porte '.$livePaidInvoices->count().' facture(s) payée(s). Supprimez chaque facture d’abord (la reprise sur le portefeuille des enseignants vous sera demandée à ce moment-là), puis supprimez l’adhésion.']
             : ['Des versements déjà effectués aux enseignants restent liés à cette adhésion (factures annulées ou montants ajustés). Régularisez-les manuellement avant de supprimer l’adhésion.'];
 
         return \App\Support\PaymentNotice::error(
@@ -714,22 +587,90 @@ class MembershipController extends Controller
     }
 
     /**
-     * Whether a teacher-change preview would move any money.
+     * The money half of a membership edit that changes teachers, the offer or the
+     * student, in the chosen mode (TeacherMembershipPaymentService::CHANGE_*).
      *
-     * A change with no invoices, or nothing paid yet, executes directly — a
-     * confirm dialog nobody needed is a dialog people learn to click through.
+     *  1. Reverse the teacher pay of every invoice the mode covers — all of them for a
+     *     correction, only the running ones for a change from this month. Removed
+     *     teachers give their money back (as a debt when already paid out); kept
+     *     teachers are taken and re-credited in step 3, so they net to zero.
+     *  2. Point the membership at the new teachers/offer.
+     *  3. Reprocess exactly those invoices against the new teacher list: kept teachers
+     *     are reactivated and healed, added teachers are paid, removed teachers stay
+     *     dead. Finished invoices a from-now change left alone are not touched at all.
+     *
+     * Used twice per edit: inside a rolled-back savepoint to show the dialog, and for
+     * real once confirmed — the dialog and the action are the same code.
+     *
+     * @return array<string, mixed> the merged reversal outcome
      */
-    private static function previewMovesMoney(array $preview): bool
+    private function applyMembershipChange(Membership $membership, array $validated, string $mode, TeacherMembershipPaymentService $paymentService): array
     {
-        if ((($preview['reversal'] ?? [])['total_reversed'] ?? 0) > 0) {
-            return true;
+        $reversal = TeacherMembershipPaymentService::emptyReversalOutcome();
+        $blockedInvoiceIds = [];
+
+        $invoices = TeacherMembershipPaymentService::invoicesForChange($membership, $mode);
+        $recoverKeys = TeacherMembershipPaymentService::removedTeacherKeys(
+            is_array($membership->teachers) ? $membership->teachers : [],
+            $validated['teachers']
+        );
+
+        foreach ($invoices as $invoice) {
+            // $clearQueue = false: the queue describes the schedule, not the
+            // money. Wiping it here strands kept teachers' future months
+            // with no error anywhere; reprocess rebuilds from the preserved
+            // queue instead. Destroy (invoice gone) still clears.
+            $outcome = $paymentService->reverseInvoicePayments($invoice, null, false, $recoverKeys);
+
+            $reversal['applied'] = array_merge($reversal['applied'], $outcome['applied']);
+            $reversal['blocked'] = array_merge($reversal['blocked'], $outcome['blocked']);
+            $reversal['skipped'] = array_merge($reversal['skipped'], $outcome['skipped'] ?? []);
+            $reversal['messages'] = array_merge($reversal['messages'], $outcome['messages']);
+            $reversal['total_reversed'] += $outcome['total_reversed'];
+            $reversal['debt'] += $outcome['debt'] ?? 0;
+
+            // A reversal that took nothing and left money blocked (inactive rows
+            // holding money) has nothing to heal: excluded from reprocessing.
+            if (($outcome['applied'] ?? []) === [] && $outcome['blocked'] !== []) {
+                $blockedInvoiceIds[] = $invoice->id;
+            }
         }
 
-        if ((($preview['reversal'] ?? [])['blocked'] ?? []) !== []) {
-            return true;
+        $reversal['total_reversed'] = round($reversal['total_reversed'], 2);
+        $reversal['debt'] = round($reversal['debt'], 2);
+        $reversal['reversed'] = $reversal['total_reversed'] > 0;
+        $reversal['messages'] = array_values(array_unique($reversal['messages']));
+
+        // Records still active on an invoice that no longer exists (trashed): no
+        // reversal can reach them, and leaving them active would double-count on
+        // the next payout run. Records of LIVE invoices a from-now change left
+        // alone stay active — they belong to the teacher who taught those months.
+        $liveInvoiceIds = $membership->invoices()->pluck('id')->all();
+
+        \App\Models\TeacherMembershipPayment::where('membership_id', $membership->id)
+            ->where('is_active', true)
+            ->where(fn ($q) => $q->whereNull('invoice_id')->orWhereNotIn('invoice_id', $liveInvoiceIds ?: [0]))
+            ->update(['is_active' => false]);
+
+        $membership->update([
+            'student_id' => $validated['student_id'],
+            'offer_id' => $validated['offer_id'],
+            'teachers' => $validated['teachers'],
+        ]);
+
+        $reprocess = $paymentService->reprocessMembershipInvoices(
+            $membership,
+            $blockedInvoiceIds,
+            $invoices->pluck('id')->all()
+        );
+
+        if (! ($reprocess['success'] ?? false)) {
+            throw new \RuntimeException(
+                'Le recalcul des paiements enseignants a échoué après la mise à jour. Aucune modification n\'a été enregistrée.'
+            );
         }
 
-        return array_sum(array_column($preview['added'] ?? [], 'est_amount')) > 0;
+        return $reversal;
     }
 
     /**

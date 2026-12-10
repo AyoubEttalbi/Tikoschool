@@ -84,10 +84,11 @@ function makeSwapFixture(float $paid = 300.0): array
     return compact('school', 'admin', 'kept', 'removed', 'replacement', 'student', 'offer', 'membership', 'invoice');
 }
 
-function confirmSwap($test, array $f): void
+function confirmSwap($test, array $f, string $mode = TeacherMembershipPaymentService::CHANGE_FROM_NOW): void
 {
     $test->actingAs($f['admin'])->put("/memberships/{$f['membership']->id}", [
         'confirm_teachers_change' => true,
+        'change_mode' => $mode,
         'payload' => [
             'student_id' => $f['student']->id,
             'offer_id' => $f['offer']->id,
@@ -104,15 +105,15 @@ function walletOf(Teacher $t): float
     return round((float) $t->fresh()->wallet, 2);
 }
 
-test('F: a swap on a past-month invoice pays the kept teacher back', function () {
+test('F: a correction on a past-month invoice pays the kept teacher back', function () {
     Carbon::setTestNow('2026-10-02 21:19:00');
     $f = makeSwapFixture();
     expect(walletOf($f['kept']))->toBe(60.0);
 
-    // November, a few days after the last payment — inside the window.
+    // November: October is finished, so only a CORRECTION redoes it.
     $f['invoice']->update(['last_payment_date' => Carbon::parse('2026-10-31 19:48:00')]);
     Carbon::setTestNow('2026-11-03 22:05:00');
-    confirmSwap($this, $f);
+    confirmSwap($this, $f, TeacherMembershipPaymentService::CHANGE_CORRECTION);
 
     expect(walletOf($f['kept']))->toBe(60.0, 'Kept teacher: reversed and paid back, net unchanged.')
         ->and(walletOf($f['removed']))->toBe(0.0)
@@ -124,7 +125,7 @@ test('late swap: the month moves from the removed teacher to the replacement', f
     $f = makeSwapFixture();
     expect(walletOf($f['removed']))->toBe(60.0);
 
-    Carbon::setTestNow('2026-10-20 10:00:00'); // 19 days later — past the window
+    Carbon::setTestNow('2026-10-20 10:00:00'); // 19 days later — no deadline any more
     confirmSwap($this, $f);
 
     expect(walletOf($f['removed']))->toBe(0.0, 'The removed teacher gives the month back.')
@@ -147,12 +148,12 @@ test('late swap: a removed teacher already paid out ends with a debt', function 
         ->and(walletOf($f['replacement']))->toBe(60.0);
 });
 
-test('a swap on a finished invoice past the window moves no money', function () {
+test('a "from this month" swap on a finished invoice moves no money', function () {
     Carbon::setTestNow('2026-09-03 10:00:00');
     $f = makeSwapFixture();
 
-    Carbon::setTestNow('2026-10-20 10:00:00'); // September is over, payment 47 days ago
-    confirmSwap($this, $f);
+    Carbon::setTestNow('2026-10-20 10:00:00'); // September is over
+    confirmSwap($this, $f, TeacherMembershipPaymentService::CHANGE_FROM_NOW);
 
     expect(walletOf($f['removed']))->toBe(60.0, 'Settled history: the teacher who taught September keeps it.')
         ->and(walletOf($f['replacement']))->toBe(0.0, 'Nobody new is paid for a finished month.')

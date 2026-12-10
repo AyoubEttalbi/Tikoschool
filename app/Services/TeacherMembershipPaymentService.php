@@ -17,26 +17,19 @@ use Illuminate\Support\Facades\Log;
 class TeacherMembershipPaymentService
 {
     /**
-     * How long after the LAST PAYMENT a deleted invoice may still be clawed back out of
-     * the teachers' wallets.
+     * THE CLAW-BACK RULE (Dec 2026, both clients): deleting an invoice ALWAYS takes the
+     * teachers' share back out of their wallets, however long ago it was paid. There is
+     * no deadline any more — it used to be 7 days after the last payment, after which
+     * the teachers kept the money.
      *
-     * Deleting the invoice is ALWAYS allowed. What expires is the claw-back: past this many
-     * days the teachers keep what they have already been paid, and whoever pressed delete is
-     * told so explicitly (see reverseInvoicePayments()).
+     * When the money was already paid out in cash, the wallet goes negative: a debt the
+     * teacher's next commissions absorb (TeacherWalletService::debit with
+     * $allowOverdraft). Nothing is silently left behind.
      *
-     * The clock starts when the MONEY MOVED (last_payment_date, falling back to the
-     * invoice's creation for pay-on-create rows) — never at billDate. billDate anchors the
-     * billing PERIOD (the 1st of the month, however late the pupil actually paid), so a
-     * pupil paying on the 13th for a month billed on the 1st used to read as "13 days
-     * since billing" on day one: every deletion was already past the deadline and no
-     * wallet was ever corrected, which is precisely the window the rule exists for.
-     *
-     * ONE definition. The rule used to be written as a bare `<= 10` in two separate branches
-     * of reverseTeacherPayment(), which is how the single-month and multi-month paths came to
-     * disagree about what "already paid" meant.
+     * The protection moved to the person, not the clock: every action that takes money
+     * out of a wallet asks first (App\Support\WalletImpact + PaymentNotice), and the
+     * confirmation is written to the activity log with who pressed it.
      */
-    public const REVERSAL_DEADLINE_DAYS = 7;
-
     private ?TeacherWalletService $walletService = null;
 
     /**
@@ -298,8 +291,9 @@ class TeacherMembershipPaymentService
                 'current_month_added_to_selected' => in_array($currentMonth, $selectedMonths),
             ]);
 
-            // Process each teacher
-            foreach ($membership->teachers as $teacherData) {
+            // Process each teacher — the one who holds this invoice's subject, see
+            // teachersForInvoice().
+            foreach ($this->teachersForInvoice($membership, $invoice) as $teacherData) {
                 $this->processTeacherPayment(
                     $teacherData,
                     $membership,
@@ -335,6 +329,70 @@ class TeacherMembershipPaymentService
         }
 
         return $result;
+    }
+
+    /**
+     * Who is paid for each subject of THIS invoice.
+     *
+     * Normally the membership's teachers. The exception is a finished invoice left
+     * alone by a "from this month" teacher change (CHANGE_FROM_NOW): its subject is
+     * still held by the old teacher's ACTIVE record, because that teacher taught the
+     * month. Editing that old invoice later (a correction of the amount, say) must
+     * settle the old teacher's record — paying the membership's new teacher instead
+     * would pay the same month twice, once to each (the prod 7502 bug class).
+     *
+     * A substitution happens only when the membership's teacher has no record at all
+     * on the invoice AND another teacher, no longer on the membership, holds an active
+     * record for the same subject. Reversed records are inactive, so a correction or a
+     * running-invoice swap (which reverse first) is never substituted.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function teachersForInvoice(Membership $membership, Invoice $invoice): array
+    {
+        $teachers = is_array($membership->teachers) ? $membership->teachers : [];
+        $records = TeacherMembershipPayment::where('invoice_id', $invoice->id)->get();
+
+        if ($records->isEmpty()) {
+            return $teachers;
+        }
+
+        $onMembership = array_map(
+            fn ($t) => is_array($t) ? self::teacherKey($t['teacherId'] ?? null, $t['subject'] ?? '') : '',
+            $teachers
+        );
+
+        foreach ($teachers as $i => $teacherData) {
+            if (! is_array($teacherData)) {
+                continue;
+            }
+
+            $subject = OfferPercentages::normalise((string) ($teacherData['subject'] ?? ''));
+
+            $ownsRecord = $records->contains(fn ($r) => (int) $r->teacher_id === (int) ($teacherData['teacherId'] ?? 0)
+                && OfferPercentages::normalise((string) ($r->teacher_subject ?? '')) === $subject);
+
+            if ($ownsRecord) {
+                continue;
+            }
+
+            $holder = $records->first(fn ($r) => $r->is_active
+                && OfferPercentages::normalise((string) ($r->teacher_subject ?? '')) === $subject
+                && ! in_array(self::teacherKey($r->teacher_id, $r->teacher_subject), $onMembership, true));
+
+            if ($holder) {
+                Log::info('Invoice subject kept by the teacher who taught it (from-now change)', [
+                    'invoice_id' => $invoice->id,
+                    'subject' => $subject,
+                    'holder_teacher_id' => $holder->teacher_id,
+                    'membership_teacher_id' => $teacherData['teacherId'] ?? null,
+                ]);
+
+                $teachers[$i] = ['teacherId' => (int) $holder->teacher_id, 'subject' => $holder->teacher_subject] + $teacherData;
+            }
+        }
+
+        return $teachers;
     }
 
     /**
@@ -1806,286 +1864,6 @@ class TeacherMembershipPaymentService
     }
 
     /**
-     * Undo the teacher-side effects of an invoice that is being deleted.
-     *
-     * THE RULE
-     * --------
-     *   within REVERSAL_DEADLINE_DAYS of the billing date
-     *       every dirham credited to the teachers for this invoice is taken back.
-     *
-     *   after REVERSAL_DEADLINE_DAYS
-     *       the teachers KEEP what they were already paid. Nothing is clawed back.
-     *
-     * In BOTH cases the scheduled months that have not been paid yet are cancelled, because
-     * an invoice that no longer exists must never keep generating monthly credits.
-     *
-     * WHY THIS RETURNS A STRUCTURE
-     * ----------------------------
-     * "The invoice was deleted but the teacher keeps 240 DH" is a fact the person pressing
-     * delete has to be told. This used to return void and write the decision to the log, so
-     * the UI reported an unqualified success either way and the money quietly stayed put.
-     * The returned array names each teacher, the amount and the reason, and carries
-     * ready-to-display French messages.
-     *
-     * @return array{
-     *     reversed: bool,
-     *     total_reversed: float,
-     *     days_since_payment: int|null,
-     *     deadline_days: int,
-     *     within_deadline: bool,
-     *     applied: array<int, array<string, mixed>>,
-     *     blocked: array<int, array<string, mixed>>,
-     *     skipped: array<int, array<string, mixed>>,
-     *     messages: array<int, string>
-     * }
-     */
-    /**
-     * What deleting this invoice WOULD do, without doing any of it.
-     *
-     * Lets the controller ask before it acts: past the deadline the user is shown what the
-     * teachers will keep and asked to confirm, instead of finding out afterwards that an
-     * irreversible delete has already happened.
-     *
-     * Shares the deadline arithmetic with reverseInvoicePayments() through
-     * reversalDeadlineState(), so the preview and the action can never disagree — a preview
-     * that promised one thing and a delete that did another would be worse than no preview.
-     *
-     * @return array{
-     *     reversed: bool, total_reversed: float, days_since_payment: int|null,
-     *     deadline_days: int, within_deadline: bool,
-     *     applied: array<int, array<string, mixed>>, blocked: array<int, array<string, mixed>>,
-     *     skipped: array<int, array<string, mixed>>, messages: array<int, string>
-     * }
-     */
-    /** @param  array<int, string>  $recoverKeys  see reverseInvoicePayments() */
-    public function previewInvoiceReversal(Invoice $invoice, array $recoverKeys = []): array
-    {
-        [$daysSincePayment, $withinDeadline] = self::reversalDeadlineState($invoice);
-
-        $outcome = $this->emptyReversalOutcome($daysSincePayment, $withinDeadline);
-
-        foreach ($this->reversibleRecords($invoice) as $record) {
-            $teacher = Teacher::find($record->teacher_id);
-
-            if (! $teacher) {
-                continue;
-            }
-
-            $recover = in_array(self::teacherKey($record->teacher_id, $record->teacher_subject), $recoverKeys, true);
-            $paid = round((float) ($record->total_paid_to_teacher ?? 0), 2);
-
-            // Same claim as the real reversal: post-ledger, the ledger is the claim.
-            if ($this->settlesAgainstLedger($invoice, $record)) {
-                $paid = max($paid, $this->ledgerHeldForRecord($record));
-            }
-
-            // Same ledger-truth cap as the real reversal, or the dialog promises
-            // money that is already gone. Fully reversed rows are dropped so a
-            // no-op edit does not open a confirm dialog for nothing. (Confirm
-            // additionally records the refusal as `skipped` and heals the stale
-            // totals; preview only hides — amounts agree either way.)
-            $held = $paid > 0
-                ? $this->ledgerHeldForInvoice($teacher->id, $invoice->id, $record->teacher_subject ?? null, (int) $record->id)
-                : 0.0;
-
-            if ($held !== null) {
-                if ($held <= 0) {
-                    continue;
-                }
-
-                $paid = min($paid, $held);
-            }
-
-            if ($paid <= 0) {
-                continue;
-            }
-
-            $entry = [
-                'record_id' => $record->id,
-                'teacher_id' => $teacher->id,
-                'teacher_name' => trim($teacher->first_name.' '.$teacher->last_name),
-                'subject' => $record->teacher_subject,
-                'amount' => $paid,
-                'cancelled_months' => array_values($record->months_rest_not_paid_yet ?? []),
-            ];
-
-            // A removed teacher always gives the money back — as a debt when the
-            // wallet no longer holds it. Nothing is blocked for them.
-            if ($recover) {
-                $outcome['total_reversed'] += $paid;
-                $outcome['applied'][] = $entry + ['reason' => 'reversed'];
-
-                continue;
-            }
-
-            if (! $withinDeadline) {
-                $outcome['blocked'][] = $entry + ['reason' => 'deadline_passed'];
-
-                continue;
-            }
-
-            $wallet = round((float) $teacher->wallet, 2);
-
-            if ($wallet <= 0) {
-                $outcome['blocked'][] = $entry + ['reason' => $wallet < 0 ? 'advance_outstanding' : 'wallet_empty'];
-
-                continue;
-            }
-
-            $recoverable = min($paid, $wallet);
-            $outcome['total_reversed'] += $recoverable;
-            $outcome['applied'][] = $entry + ['amount' => $recoverable, 'reason' => 'reversed'];
-
-            if ($recoverable < $paid) {
-                $outcome['blocked'][] = $entry + [
-                    'amount' => round($paid - $recoverable, 2),
-                    'reason' => 'wallet_insufficient',
-                ];
-            }
-        }
-
-        // Same sweep as the real reversal: inactive rows holding money must
-        // appear in the dialog, or confirm promises a clean slate it cannot deliver.
-        $stale = TeacherMembershipPayment::where('invoice_id', $invoice->id)
-            ->where('is_active', false)
-            ->get()
-            ->filter(fn ($row) => round((float) ($row->total_paid_to_teacher ?? 0), 2) > 0);
-
-        foreach ($stale as $record) {
-            $staleTeacher = Teacher::find($record->teacher_id);
-
-            $outcome['blocked'][] = [
-                'record_id' => $record->id,
-                'teacher_id' => $record->teacher_id,
-                'teacher_name' => $staleTeacher ? trim($staleTeacher->first_name.' '.$staleTeacher->last_name) : '',
-                'subject' => $record->teacher_subject,
-                'amount' => round((float) $record->total_paid_to_teacher, 2),
-                'cancelled_months' => [],
-                'reason' => 'record_inactive',
-            ];
-        }
-
-        $outcome['total_reversed'] = round($outcome['total_reversed'], 2);
-        $outcome['reversed'] = $outcome['total_reversed'] > 0;
-        $outcome['messages'] = $this->buildReversalMessages($outcome);
-
-        return $outcome;
-    }
-
-    /**
-     * How long ago this invoice's money actually moved, and whether that is still inside
-     * the window.
-     *
-     * Static on purpose: MembershipController asks the same question when deciding
-     * whether a membership holding paid invoices may be deleted, and the two call
-     * sites must never disagree about what "settled" means.
-     *
-     * @return array{0: int|null, 1: bool}
-     */
-    public static function reversalDeadlineState(Invoice $invoice): array
-    {
-        // The payment moment, not the billing anchor: last_payment_date is stamped by
-        // every amountPaid change, and created_at covers pay-on-create. See
-        // REVERSAL_DEADLINE_DAYS for why billDate must never decide this.
-        $paymentAt = $invoice->last_payment_date ?: $invoice->created_at;
-
-        // Carbon 3 returns a SIGNED difference, so measuring FORWARD from the payment
-        // gives a positive number of elapsed days. A negative value means a post-dated
-        // payment — comfortably inside the window, handled by the same comparison.
-        $daysSincePayment = $paymentAt
-            ? (int) \Carbon\Carbon::parse($paymentAt)->startOfDay()->diffInDays(now()->startOfDay(), false)
-            : null;
-
-        // No payment moment at all means the deadline cannot be measured. The safe answer
-        // is to leave the teachers' money alone rather than guess, so it is treated as
-        // expired.
-        return [
-            $daysSincePayment,
-            $daysSincePayment !== null && $daysSincePayment <= self::REVERSAL_DEADLINE_DAYS,
-        ];
-    }
-
-    /**
-     * Whether an invoice's teacher money is settled: nothing paid, or the last
-     * payment is past the reversal window.
-     *
-     * This is the membership-delete predicate. A settled invoice's money is history —
-     * deleting its membership must freeze the rows, never move the wallets.
-     */
-    public static function isInvoiceSettled(Invoice $invoice): bool
-    {
-        if (round((float) ($invoice->amountPaid ?? 0), 2) <= 0) {
-            return true;
-        }
-
-        [, $withinDeadline] = self::reversalDeadlineState($invoice);
-
-        return ! $withinDeadline;
-    }
-
-    /**
-     * Freeze a deleted membership's payout rows WITHOUT moving any wallet money.
-     *
-     * Settled-delete only: the teachers earned this long ago. Totals stay
-     * byte-identical so the ledger keeps reconciling; the rows leave the active
-     * set and their queued months are cleared so the monthly cron can never pay
-     * them again. Never routed through reverseInvoicePayments(), which debits.
-     *
-     * @return array<int, array{record_id: int, teacher_id: int, teacher_name: string, subject: string|null, invoice_id: int|null, kept: float}>
-     */
-    public function settleMembershipPayouts(Membership $membership): array
-    {
-        $summary = [];
-
-        $rows = TeacherMembershipPayment::where('membership_id', $membership->id)
-            ->where('is_active', true)
-            ->lockForUpdate()
-            ->get();
-
-        $teachers = Teacher::whereIn('id', $rows->pluck('teacher_id')->unique())->get()->keyBy('id');
-
-        foreach ($rows as $record) {
-            // Fail closed: this function freezes money instead of reversing it, so
-            // it must never run on fresh money even if a future caller skips the
-            // delete block. Rows on trashed/zero invoices cannot reach here through
-            // the block, and are left to it — this guard only stops fresh ones.
-            $invoice = $record->invoice_id ? Invoice::find($record->invoice_id) : null;
-
-            if ($invoice && round((float) ($invoice->amountPaid ?? 0), 2) > 0 && ! self::isInvoiceSettled($invoice)) {
-                throw new \LogicException("Refusing to settle fresh invoice {$invoice->id}");
-            }
-
-            $kept = round((float) ($record->total_paid_to_teacher ?? 0), 2);
-
-            $record->update([
-                'is_active' => false,
-                'months_rest_not_paid_yet' => [],
-            ]);
-
-            Log::info('Settled teacher membership payment record on membership delete: totals frozen, no wallet movement', [
-                'record_id' => $record->id,
-                'teacher_id' => $record->teacher_id,
-                'membership_id' => $membership->id,
-                'invoice_id' => $record->invoice_id,
-                'kept_amount' => $kept,
-            ]);
-
-            $teacher = $teachers->get($record->teacher_id);
-
-            $summary[] = [
-                'record_id' => $record->id,
-                'teacher_id' => $record->teacher_id,
-                'teacher_name' => $teacher ? trim($teacher->first_name.' '.$teacher->last_name) : '',
-                'subject' => $record->teacher_subject,
-                'invoice_id' => $record->invoice_id,
-                'kept' => $kept,
-            ];
-        }
-
-        return $summary;
-    }
-
-    /**
      * Deliberately NOT gated on the membership existing, and keyed on invoice_id ALONE.
      *
      * The previous `where('membership_id', ...)` filter meant records whose membership_id had
@@ -2102,14 +1880,14 @@ class TeacherMembershipPaymentService
     }
 
     /** @return array<string, mixed> */
-    private function emptyReversalOutcome(?int $daysSincePayment, bool $withinDeadline): array
+    public static function emptyReversalOutcome(): array
     {
         return [
             'reversed' => false,
             'total_reversed' => 0.0,
-            'days_since_payment' => $daysSincePayment,
-            'deadline_days' => self::REVERSAL_DEADLINE_DAYS,
-            'within_deadline' => $withinDeadline,
+            // Money taken beyond what the wallet held: recorded as a debt
+            // (negative wallet) that the teacher's next commissions absorb.
+            'debt' => 0.0,
             'applied' => [],
             'blocked' => [],
             // Rows the guard refused: the money was already taken back, so there
@@ -2121,18 +1899,26 @@ class TeacherMembershipPaymentService
     }
 
     /**
+     * Undo the teacher-side effects of an invoice: every dirham credited to its
+     * teachers is taken back, and the scheduled months not paid yet are cancelled.
+     *
+     * No deadline (see the class note): an invoice paid months ago reverses exactly
+     * like one paid yesterday. Money already paid out in cash is taken anyway, as a
+     * debt (negative wallet) — reported in `debt` so the dialog can say so.
+     *
+     * The returned structure names each teacher, the amount and the outcome;
+     * App\Support\PaymentNotice turns it into what the user reads.
+     *
      * @param  array<int, string>  $recoverKeys  "teacherId|normalised subject" of teachers being
-     *                                           REMOVED by a membership edit. Their money for this
-     *                                           invoice is always recovered — past the window too,
-     *                                           and as a debt when it was already paid out — because
-     *                                           a replacement is paid for the same months (Nov 2026
-     *                                           rule; prod 7502 paid the PC month twice).
+     *                                           REMOVED by a membership edit. Only changes the
+     *                                           ledger note ('teacher removed from membership').
+     * @return array{reversed: bool, total_reversed: float, debt: float,
+     *     applied: array<int, array<string, mixed>>, blocked: array<int, array<string, mixed>>,
+     *     skipped: array<int, array<string, mixed>>, messages: array<int, string>}
      */
     public function reverseInvoicePayments(Invoice $invoice, ?array $oldData = null, bool $clearQueue = true, array $recoverKeys = []): array
     {
-        [$daysSincePayment, $withinDeadline] = self::reversalDeadlineState($invoice);
-
-        $outcome = $this->emptyReversalOutcome($daysSincePayment, $withinDeadline);
+        $outcome = self::emptyReversalOutcome();
 
         // Inactive rows still holding money (blocked-path leftovers, pre-fix
         // reversals without decrement): the old code skipped them silently and
@@ -2166,7 +1952,6 @@ class TeacherMembershipPaymentService
             $this->reverseTeacherPayment(
                 $record,
                 $invoice,
-                $withinDeadline,
                 $outcome,
                 $clearQueue,
                 in_array(self::teacherKey($record->teacher_id, $record->teacher_subject), $recoverKeys, true)
@@ -2174,15 +1959,15 @@ class TeacherMembershipPaymentService
         }
 
         $outcome['total_reversed'] = round($outcome['total_reversed'], 2);
+        $outcome['debt'] = round($outcome['debt'], 2);
         $outcome['reversed'] = $outcome['total_reversed'] > 0;
         $outcome['messages'] = $this->buildReversalMessages($outcome);
 
         Log::info('Invoice reversal completed', [
             'invoice_id' => $invoice->id,
             'payment_at' => $invoice->last_payment_date?->format('Y-m-d H:i') ?? $invoice->created_at?->toDateTimeString(),
-            'days_since_payment' => $daysSincePayment,
-            'within_deadline' => $withinDeadline,
             'total_reversed' => $outcome['total_reversed'],
+            'debt' => $outcome['debt'],
             'blocked_count' => count($outcome['blocked']),
         ]);
 
@@ -2203,14 +1988,17 @@ class TeacherMembershipPaymentService
      * newly added teachers get fresh records plus their immediate credit, and removed
      * teachers are never touched — their records stay dead.
      *
-     * Invoices with blocked reversals (past the deadline, empty wallet) are SKIPPED,
-     * unless part of the money was actually taken (partial recovery): no money
-     * moved there, so there is nothing to heal, and processing would only
-     * flip flags.
+     * Invoices whose reversal moved nothing and left money blocked (inactive
+     * records still holding money) are SKIPPED on legacy invoices: no money moved
+     * there, so there is nothing to heal, and processing would only flip flags.
+     *
+     * $onlyInvoiceIds limits the run to the invoices the edit actually touched — a
+     * "from this month" change leaves finished invoices exactly as they were.
      *
      * @param  array<int>  $blockedInvoiceIds  invoice ids with a fully blocked reversal
+     * @param  array<int>|null  $onlyInvoiceIds  null = every invoice of the membership
      */
-    public function reprocessMembershipInvoices(Membership $membership, array $blockedInvoiceIds = []): array
+    public function reprocessMembershipInvoices(Membership $membership, array $blockedInvoiceIds = [], ?array $onlyInvoiceIds = null): array
     {
         $result = [
             'success' => true,
@@ -2220,6 +2008,10 @@ class TeacherMembershipPaymentService
         ];
 
         $invoices = $membership->invoices()->get();
+
+        if ($onlyInvoiceIds !== null) {
+            $invoices = $invoices->whereIn('id', $onlyInvoiceIds);
+        }
 
         foreach ($invoices as $invoice) {
             // Post-ledger invoices always reprocess: settlement diffs against what the
@@ -2305,121 +2097,6 @@ class TeacherMembershipPaymentService
     }
 
     /**
-     * What changing a membership's teachers WOULD do to wallets, without doing it.
-     *
-     * Readonly: built from previewInvoiceReversal() (which never writes) plus ledger
-     * reads. Feeds the confirm dialog in MembershipController::update() so whoever
-     * presses save sees, per teacher, what leaves a wallet, what is blocked and why,
-     * and what a new teacher is estimated to receive.
-     *
-     * Amounts in the teacher rows are deliberately IGNORED for classification (only
-     * teacher + subject count): the form resubmits float dust (49.999998999999995),
-     * and the commission math never reads those amounts anyway.
-     *
-     * @param  array<int, array<string, mixed>>  $newTeachers
-     */
-    public function previewMembershipTeacherChange(Membership $membership, array $newTeachers, Offer $offer): array
-    {
-        $key = fn ($t) => (string) (is_array($t) ? ($t['teacherId'] ?? '') : '')
-            .'|'.OfferPercentages::normalise((string) (is_array($t) ? ($t['subject'] ?? '') : ''));
-
-        $oldTeachers = is_array($membership->teachers) ? $membership->teachers : [];
-        $oldKeys = array_map($key, $oldTeachers);
-        $newKeys = array_map($key, $newTeachers);
-
-        $removed = array_values(array_filter($oldTeachers, fn ($t) => ! in_array($key($t), $newKeys, true)));
-        $added = array_values(array_filter($newTeachers, fn ($t) => ! in_array($key($t), $oldKeys, true)));
-
-        // Every invoice's reversal preview, merged — the exact figures the confirm
-        // step would take back (or be blocked from taking).
-        $reversal = $this->emptyReversalOutcome(null, true);
-        $invoices = $membership->invoices()->get();
-        $recoverKeys = self::removedTeacherKeys($oldTeachers, $newTeachers);
-
-        foreach ($invoices as $invoice) {
-            $outcome = $this->previewInvoiceReversal($invoice, self::recoverKeysFor($invoice, $recoverKeys));
-            $reversal['applied'] = array_merge($reversal['applied'], $outcome['applied']);
-            $reversal['blocked'] = array_merge($reversal['blocked'], $outcome['blocked']);
-            $reversal['total_reversed'] += $outcome['total_reversed'];
-            $reversal['within_deadline'] = $reversal['within_deadline'] && $outcome['within_deadline'];
-        }
-
-        $reversal['total_reversed'] = round($reversal['total_reversed'], 2);
-        $reversal['reversed'] = $reversal['total_reversed'] > 0;
-        $reversal['messages'] = $this->buildReversalMessages($reversal);
-
-        // Per-teacher take-back, summed across the membership's invoices.
-        $takeBack = [];
-
-        foreach (array_merge($reversal['applied'], $reversal['blocked']) as $row) {
-            $k = ((int) ($row['teacher_id'] ?? 0)).'|'.OfferPercentages::normalise((string) ($row['subject'] ?? ''));
-
-            if (! isset($takeBack[$k])) {
-                $takeBack[$k] = [
-                    'teacher_id' => (int) ($row['teacher_id'] ?? 0),
-                    'teacher_name' => $row['teacher_name'] ?? '',
-                    'subject' => $row['subject'] ?? '',
-                    'amount' => 0.0,
-                    'blocked_reason' => null,
-                ];
-            }
-
-            $takeBack[$k]['amount'] = round($takeBack[$k]['amount'] + (float) ($row['amount'] ?? 0), 2);
-
-            if (($row['reason'] ?? 'reversed') !== 'reversed') {
-                $takeBack[$k]['blocked_reason'] = $row['reason'];
-            }
-        }
-
-        // New teachers have no records yet: estimate each invoice's total share with
-        // the NEW offer, through the same percentage resolution the payout path
-        // uses. A transient membership carries the new teacher list for the
-        // equal-distribution fallback, which reads it — no signature churn for a
-        // preview-only need.
-        $transient = new Membership;
-        $transient->setAttribute('teachers', array_values($newTeachers));
-
-        $estimates = [];
-
-        foreach ($invoices as $invoice) {
-            $studentPaid = round((float) ($invoice->amountPaid ?? 0), 2);
-
-            foreach ($added as $teacherData) {
-                $subject = (string) ($teacherData['subject'] ?? '');
-                $pct = $this->resolveTeacherPercentage($offer, $transient, $subject);
-                $k = ((string) ($teacherData['teacherId'] ?? '')).'|'.OfferPercentages::normalise($subject);
-
-                if (! isset($estimates[$k])) {
-                    $estimates[$k] = [
-                        'teacher_id' => (int) ($teacherData['teacherId'] ?? 0),
-                        'teacher_name' => $this->teacherLabel((int) ($teacherData['teacherId'] ?? 0)),
-                        'subject' => $subject,
-                        'share_pct' => $pct,
-                        'est_amount' => 0.0,
-                    ];
-                }
-
-                $estimates[$k]['est_amount'] = round($estimates[$k]['est_amount'] + $studentPaid * $pct / 100, 2);
-            }
-        }
-
-        return [
-            'membership_id' => $membership->id,
-            'invoice_ids' => $invoices->pluck('id')->all(),
-            'removed' => array_values(array_filter(array_map(
-                fn ($t) => $takeBack[(string) ($t['teacherId'] ?? '').'|'.OfferPercentages::normalise((string) ($t['subject'] ?? ''))] ?? null,
-                $removed
-            ))),
-            'kept_take_back' => array_values(array_filter(array_map(
-                fn ($t) => $takeBack[(string) ($t['teacherId'] ?? '').'|'.OfferPercentages::normalise((string) ($t['subject'] ?? ''))] ?? null,
-                array_values(array_filter($oldTeachers, fn ($t) => in_array($key($t), $newKeys, true)))
-            ))),
-            'added' => array_values($estimates),
-            'reversal' => $reversal,
-        ];
-    }
-
-    /**
      * A one-line-per-fact summary of the outcome.
      *
      * These land in the log and in the returned array. What the USER reads is built by
@@ -2436,13 +2113,12 @@ class TeacherMembershipPaymentService
             fn ($r) => in_array($r['reason'], $reasons, true)
         ) !== [];
 
-        if ($hasReason(['deadline_passed'])) {
-            $messages[] = 'Dernier paiement de plus de '.$outcome['deadline_days']
-                .' jours : les enseignants gardent ce qui leur a été versé.';
+        if ($hasReason(['record_inactive'])) {
+            $messages[] = 'Des versements déjà désactivés restent à régulariser à la main.';
         }
 
-        if ($hasReason(['wallet_empty', 'wallet_insufficient', 'advance_outstanding'])) {
-            $messages[] = 'Un solde n\'a pas permis de tout reprendre.';
+        if (($outcome['debt'] ?? 0) > 0) {
+            $messages[] = 'Une partie avait déjà été versée : elle est enregistrée comme dette sur le portefeuille.';
         }
 
         if ($outcome['total_reversed'] > 0) {
@@ -2801,10 +2477,9 @@ class TeacherMembershipPaymentService
     /**
      * Whether an invoice still covers the current month or a later one.
      *
-     * A teacher swap moves money only on a running invoice (or inside the
-     * reversal window): there the replacement teaches the months being paid.
-     * A finished invoice past the window is settled history — the teacher who
-     * taught those months keeps them and nobody new is paid for them.
+     * Decides which invoices a "from this month" membership change touches: on a
+     * running invoice the new teacher teaches the months being paid; a finished
+     * invoice is history — the teacher who taught those months keeps them.
      */
     public static function isRunning(Invoice $invoice): bool
     {
@@ -2824,17 +2499,40 @@ class TeacherMembershipPaymentService
     }
 
     /**
-     * The removed-teacher keys that apply to one invoice: inside the reversal
-     * window, or on a running invoice. Empty otherwise (settled history).
+     * A membership edit that changes teachers or the offer is one of two things,
+     * and only the person making it knows which — so the dialog asks:
      *
-     * @param  array<int, string>  $recoverKeys
-     * @return array<int, string>
+     *  - CORRECTION: the membership was entered wrong (wrong teacher, wrong offer).
+     *    Every invoice is redone: the wrong teacher gives back everything, the
+     *    right one is paid for every month.
+     *
+     *  - FROM_NOW: a real change from this month on (a teacher leaves and is
+     *    replaced). Only invoices still running are redone; finished invoices stay
+     *    with the teacher who taught them, and the new teacher is not paid for
+     *    months they never taught.
      */
-    public static function recoverKeysFor(Invoice $invoice, array $recoverKeys): array
-    {
-        [, $withinDeadline] = self::reversalDeadlineState($invoice);
+    public const CHANGE_CORRECTION = 'correction';
 
-        return ($withinDeadline || self::isRunning($invoice)) ? $recoverKeys : [];
+    public const CHANGE_FROM_NOW = 'from_now';
+
+    /** @return array<int, string> */
+    public static function changeModes(): array
+    {
+        return [self::CHANGE_CORRECTION, self::CHANGE_FROM_NOW];
+    }
+
+    /**
+     * The invoices a membership change redoes in the given mode.
+     *
+     * @return \Illuminate\Support\Collection<int, Invoice>
+     */
+    public static function invoicesForChange(Membership $membership, string $mode)
+    {
+        $invoices = $membership->invoices()->get();
+
+        return $mode === self::CHANGE_CORRECTION
+            ? $invoices
+            : $invoices->filter(fn (Invoice $invoice) => self::isRunning($invoice))->values();
     }
 
     /** "teacherId|normalised subject" — how a membership's teacher rows are compared. */
@@ -3042,7 +2740,6 @@ class TeacherMembershipPaymentService
     private function reverseTeacherPayment(
         TeacherMembershipPayment $record,
         Invoice $invoice,
-        bool $withinDeadline,
         array &$outcome,
         bool $clearQueue = true,
         bool $recoverAsDebt = false
@@ -3145,16 +2842,6 @@ class TeacherMembershipPaymentService
                 return;
             }
 
-            if (! $withinDeadline && ! $recoverAsDebt) {
-                if ($paidToTeacher > 0) {
-                    $outcome['blocked'][] = $entry + ['reason' => 'deadline_passed'];
-                }
-
-                $this->stopFutureMonths($record, $invoice, $clearQueue);
-
-                return;
-            }
-
             if ($paidToTeacher <= 0) {
                 $this->stopFutureMonths($record, $invoice, $clearQueue);
 
@@ -3163,26 +2850,10 @@ class TeacherMembershipPaymentService
 
             $walletBefore = round((float) $teacher->wallet, 2);
 
-            if ($walletBefore <= 0 && ! $recoverAsDebt) {
-                // The teacher has already been paid out in cash. debit() would clamp to zero
-                // and silently record nothing; say so instead, because somebody now has to
-                // recover this by hand. A strictly negative wallet is a confirmed
-                // no-change advance (arrondi caisse) not yet absorbed — distinct from an
-                // empty one, so the dialog does not misreport it.
-                $outcome['blocked'][] = $entry + ['reason' => $walletBefore < 0 ? 'advance_outstanding' : 'wallet_empty'];
-                Log::warning('Reversal blocked: teacher wallet is already at zero', [
-                    'record_id' => $record->id,
-                    'teacher_id' => $teacher->id,
-                    'invoice_id' => $invoice->id,
-                    'requested_reversal' => $paidToTeacher,
-                    'wallet_before' => $walletBefore,
-                ]);
-
-                $this->stopFutureMonths($record, $invoice, $clearQueue);
-
-                return;
-            }
-
+            // Always taken back in full. When the wallet no longer holds it (the
+            // teacher was already paid out in cash) the balance goes negative: a
+            // debt the next commissions absorb. It used to be clamped at zero and
+            // reported as "à récupérer à la main" — money nobody ever recovered.
             $this->wallet()->debit(
                 $teacher,
                 $paidToTeacher,
@@ -3192,7 +2863,7 @@ class TeacherMembershipPaymentService
                 $invoice->id,
                 $recoverAsDebt ? 'teacher removed from membership' : 'invoice deleted',
                 $record->teacher_subject,
-                $recoverAsDebt
+                true
             );
 
             // Read the applied amount back rather than assuming it. debit() clamps at zero
@@ -3203,6 +2874,8 @@ class TeacherMembershipPaymentService
 
             if ($applied > 0) {
                 $outcome['total_reversed'] += $applied;
+                // The part the wallet did not hold before this debit became debt.
+                $outcome['debt'] = ($outcome['debt'] ?? 0) + round($applied - min(max($walletBefore, 0.0), $applied), 2);
                 $outcome['applied'][] = $entry + ['amount' => $applied, 'reason' => 'reversed'];
 
                 // The record's own money fields must follow the wallet. They used to
@@ -3210,8 +2883,8 @@ class TeacherMembershipPaymentService
                 // reprocessing diffed against stale totals, saw a delta of zero and
                 // credited nothing — an active, paid-in-full record on a live invoice
                 // with the wallet short. Decrement by what was ACTUALLY taken
-                // ($applied, post-clamp), never by what was requested: past-deadline
-                // and wallet-empty paths take nothing and must leave the totals alone.
+                // ($applied), never by what was requested: a refused debit takes
+                // nothing and must leave the totals alone.
                 $record->update([
                     'total_paid_to_teacher' => round(max(0.0, $paidToTeacher - $applied), 2),
                     'immediate_wallet_amount' => round(max(0.0, (float) ($record->immediate_wallet_amount ?? 0) - $applied), 2),
@@ -3259,8 +2932,8 @@ class TeacherMembershipPaymentService
     /**
      * Cancel the payout record's remaining scheduled months.
      *
-     * Runs on EVERY deletion path, inside the deadline and outside it. The claw-back is what
-     * expires — the cancellation never does. Leaving the months queued on a deleted invoice
+     * Runs on EVERY deletion path, whether or not any money was taken back. Leaving the
+     * months queued on a deleted invoice
      * is how a teacher keeps being credited, month after month, for a bill that no longer
      * exists; the monthly cron selects purely on months_rest_not_paid_yet.
      *
