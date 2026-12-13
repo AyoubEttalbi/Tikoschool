@@ -14,12 +14,13 @@ use Spatie\Activitylog\Models\Activity;
 /*
  * SUITE — deleting a membership that holds teacher money.
  *
- * Dec 2026: there is no claw-back deadline any more, so there is no "settled"
- * money either. A membership with a paid invoice is ALWAYS blocked, however old
- * the payment: each paid invoice is deleted first, through its own confirmation
- * (which takes the teachers' share back), then the emptied membership deletes in
- * one click. (Until then, invoices older than 7 days took a "settled delete" path
- * that froze the rows and let the teachers keep the money.)
+ * Dec 2026: there is no claw-back deadline any more. What decides is the MONTH:
+ *  - a paid invoice still RUNNING (this month or later) blocks: it is deleted
+ *    first, through its own confirmation (which takes the teachers' share back),
+ *    then the membership deletes in one click;
+ *  - paid invoices whose months are all FINISHED do not block: the teachers keep
+ *    that money, their rows are frozen, no wallet moves, the invoices stay as
+ *    history. This is how assistants change a student's offer (delete + create).
  */
 
 function makePaidMembershipFixture(int $daysSincePayment = 10): array
@@ -94,7 +95,7 @@ afterEach(function () {
     Carbon::setTestNow();
 });
 
-test('a paid membership is blocked whatever the age of the payment', function (int $days) {
+test('a paid invoice for the running month blocks whatever the age of the payment', function (int $days) {
     $f = makePaidMembershipFixture($days);
     extract($f);
 
@@ -103,7 +104,7 @@ test('a paid membership is blocked whatever the age of the payment', function (i
     $this->actingAs($admin)->delete("/memberships/{$membership->id}")->assertRedirect();
 
     expect(session('payment_notice')['tone'] ?? null)->toBe('error', 'Paid money keeps the hard block.')
-        ->and(implode(' ', session('payment_notice')['messages'] ?? []))->toContain('Supprimez chaque facture')
+        ->and(implode(' ', session('payment_notice')['messages'] ?? []))->toContain('Supprimez ces factures')
         ->and($membership->fresh()->trashed())->toBeFalse('Nothing deleted.')
         ->and(membershipMoneySnapshot($teacher))->toBe($before, 'No money moved, no ledger noise.');
 })->with([2, 10, 365]);
@@ -220,4 +221,154 @@ test('invoice store ignores a client-supplied backdated payment clock', function
     expect($invoice)->not->toBeNull()
         ->and($invoice->last_payment_date)->not->toBeNull('A paid invoice stamps the clock.')
         ->and(Carbon::parse($invoice->last_payment_date)->format('Y-m-d'))->toBe('2026-08-03', 'Server time wins, not the posted backdate.');
+});
+
+test('paid invoices of finished months do not block: teachers keep the money', function () {
+    $f = makePaidMembershipFixture(10);
+    extract($f);
+
+    // Two months later the August invoice is history.
+    Carbon::setTestNow('2026-10-05 10:00:00');
+
+    $before = membershipMoneySnapshot($teacher);
+
+    $this->actingAs($admin)->delete("/memberships/{$membership->id}")->assertRedirect();
+
+    $notice = session('payment_notice');
+
+    expect($membership->fresh()->trashed())->toBeTrue('Finished months never block.')
+        ->and((float) $teacher->fresh()->wallet)->toBe(100.0, 'The teacher keeps what he earned.')
+        ->and(TeacherWalletEntry::count())->toBe($before['ledger_count'], 'No ledger row.')
+        ->and($invoice->fresh())->not->toBeNull('The paid invoice stays as history.')
+        ->and($invoice->fresh()->trashed())->toBeFalse()
+        ->and(TeacherMembershipPayment::where('membership_id', $membership->id)->where('is_active', true)->count())->toBe(0, 'Rows frozen.')
+        ->and($notice['tone'] ?? null)->toBe('success')
+        ->and(collect($notice['details'] ?? [])->pluck('note')->all())->toContain('Gardé par l’enseignant');
+
+    $log = Activity::where('subject_type', Membership::class)->where('subject_id', $membership->id)->sole();
+    expect(json_encode($log->properties))->toContain('finished_delete')->toContain('rows_kept');
+
+    // The teacher's statement still shows August and still equals the wallet;
+    // the nightly invariants stay green (frozen rows are not "à régulariser").
+    $statement = App\Support\TeacherEarnings::statement($teacher->fresh());
+    $summary = $statement['summary'];
+    expect($summary['reconciles'])->toBeTrue()
+        ->and($summary['balance'])->toBe(100.0)
+        ->and($statement['rows']->pluck('status')->all())->toBe(['kept_removed']);
+    $this->artisan('ledger:invariants')->assertSuccessful();
+});
+
+test('the finished-delete notice hides teacher amounts from assistants', function () {
+    $f = makePaidMembershipFixture(10);
+    extract($f);
+    Carbon::setTestNow('2026-10-05 10:00:00');
+
+    $assistant = User::factory()->create(['role' => 'assistant']);
+    $assistantRecord = App\Models\Assistant::factory()->create(['email' => $assistant->email]);
+    $assistantRecord->schools()->attach($school->id);
+
+    $this->actingAs($assistant)->delete("/memberships/{$membership->id}")->assertRedirect();
+
+    $notice = session('payment_notice');
+
+    expect($membership->fresh()->trashed())->toBeTrue()
+        ->and(collect($notice['details'] ?? [])->pluck('note')->all())->not->toContain('Gardé par l’enseignant')
+        ->and(json_encode($notice))->not->toContain('100,00 DH');
+});
+
+test('a running paid invoice next to finished ones still blocks, and only it must go', function () {
+    $f = makePaidMembershipFixture(10);
+    extract($f);
+
+    Carbon::setTestNow('2026-09-05 10:00:00');
+
+    $september = Invoice::factory()->create([
+        'membership_id' => $membership->id,
+        'student_id' => $student->id,
+        'offer_id' => $offer->id,
+        'totalAmount' => 200.0,
+        'amountPaid' => 200.0,
+        'rest' => 0,
+        'months' => 1,
+        'selected_months' => ['2026-09'],
+        'billDate' => '2026-09-01',
+        'endDate' => '2026-10-01',
+        'includePartialMonth' => false,
+    ]);
+    (new App\Services\TeacherMembershipPaymentService)->processInvoicePayment($september, [
+        'totalAmount' => 200.0, 'amountPaid' => 200.0, 'rest' => 0.0,
+        'includePartialMonth' => false, 'partialMonthAmount' => 0.0,
+    ]);
+    expect((float) $teacher->fresh()->wallet)->toBe(200.0);
+
+    $this->actingAs($admin)->delete("/memberships/{$membership->id}")->assertRedirect();
+
+    $notes = collect(session('payment_notice')['details'] ?? [])->pluck('note', 'label')->all();
+
+    expect($membership->fresh()->trashed())->toBeFalse()
+        ->and($notes['Facture n°'.$september->id] ?? null)->toBe('À supprimer d’abord (mois en cours)')
+        ->and($notes['Facture n°'.$invoice->id] ?? null)->toBe('Conservée (mois terminés)');
+
+    // Delete September (money taken back), then the membership goes through.
+    $this->actingAs($admin)->delete("/invoices/{$september->id}", ['confirm_wallet_debit' => true])->assertRedirect();
+    $this->actingAs($admin)->delete("/memberships/{$membership->id}")->assertRedirect();
+
+    expect($membership->fresh()->trashed())->toBeTrue()
+        ->and((float) $teacher->fresh()->wallet)->toBe(100.0, 'August kept, September taken back.')
+        ->and(App\Support\LedgerShortfall::find())->toBeEmpty();
+});
+
+test('an edited-down zero invoice of a finished month still blocks', function () {
+    $f = makePaidMembershipFixture(10);
+    extract($f);
+    Carbon::setTestNow('2026-10-05 10:00:00');
+
+    Invoice::whereKey($invoice->id)->update(['amountPaid' => 0.0, 'rest' => 200.0]);
+
+    $this->actingAs($admin)->delete("/memberships/{$membership->id}")->assertRedirect();
+
+    expect($membership->fresh()->trashed())->toBeFalse()
+        ->and(implode(' ', session('payment_notice')['messages'] ?? []))->toContain('manuellement');
+});
+
+test('the edit cannot change the offer once the membership has invoices', function () {
+    $f = makePaidMembershipFixture(10);
+    extract($f);
+
+    $other = Offer::factory()->create(['price' => 300.0, 'subjects' => ['Math'], 'percentage' => ['Math' => 40]]);
+    $before = membershipMoneySnapshot($teacher);
+
+    $this->actingAs($admin)->put("/memberships/{$membership->id}", [
+        'student_id' => $student->id,
+        'offer_id' => $other->id,
+        'teachers' => [['teacherId' => $teacher->id, 'subject' => 'Math', 'amount' => 120]],
+    ])->assertRedirect();
+
+    expect(session('payment_notice')['title'] ?? null)->toBe('Offre non modifiable')
+        ->and((int) $membership->fresh()->offer_id)->toBe($offer->id)
+        ->and(membershipMoneySnapshot($teacher))->toBe($before);
+});
+
+test('the offer can still change while the membership has no invoice', function () {
+    Carbon::setTestNow('2026-08-03 10:00:00');
+    $school = App\Models\School::factory()->create();
+    $admin = User::factory()->create(['role' => 'admin']);
+    $teacher = Teacher::factory()->create();
+    $teacher->schools()->attach($school->id);
+    $student = Student::factory()->create(['schoolId' => $school->id]);
+    $offer = Offer::factory()->create(['price' => 200.0, 'subjects' => ['Math'], 'percentage' => ['Math' => 50]]);
+    $other = Offer::factory()->create(['price' => 300.0, 'subjects' => ['Math'], 'percentage' => ['Math' => 40]]);
+    $membership = Membership::factory()->create([
+        'student_id' => $student->id,
+        'offer_id' => $offer->id,
+        'teachers' => [['teacherId' => $teacher->id, 'subject' => 'Math']],
+    ]);
+
+    $this->actingAs($admin)->put("/memberships/{$membership->id}", [
+        'student_id' => $student->id,
+        'offer_id' => $other->id,
+        'teachers' => [['teacherId' => $teacher->id, 'subject' => 'Math', 'amount' => 120]],
+    ])->assertRedirect();
+
+    expect((int) $membership->fresh()->offer_id)->toBe($other->id);
 });

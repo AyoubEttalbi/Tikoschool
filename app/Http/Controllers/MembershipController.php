@@ -271,6 +271,19 @@ class MembershipController extends Controller
         $this->authorizeMembership($membership);
         $this->authorizeMembershipPayload($validated);
 
+        // The edit changes teachers only, once the membership has an invoice (Dec
+        // 2026, the clients' own workflow). Every invoice keeps its own offer_id and
+        // the DB triggers `check_offer_consistency_before_*` require it to match the
+        // membership's: switching the membership's offer made every later edit of
+        // its old invoices fail. A new offer = delete the membership (its finished
+        // invoices stay as history) and create a new one.
+        if ((int) $membership->offer_id !== (int) $validated['offer_id'] && $membership->invoices()->exists()) {
+            return redirect()->back()->with('payment_notice', \App\Support\PaymentNotice::error(
+                'Offre non modifiable',
+                ['Cette adhésion a déjà des factures : son offre ne peut plus changer. Pour changer d’offre, supprimez l’adhésion puis créez-en une nouvelle avec la nouvelle offre. La modification sert uniquement à changer les enseignants.']
+            )->toArray());
+        }
+
         // Hard block, before any transaction: every teacher's subject must exist in
         // the NEW offer. The form rebuilds its rows from the selected offer and
         // back-fills old teacher ids by index, so changing the offer silently
@@ -440,17 +453,16 @@ class MembershipController extends Controller
             return redirect()->back()->withErrors(['error' => 'Adhésion déjà supprimée.']);
         }
 
-        // A membership still holding teacher money is never deleted directly:
-        // deactivating the payout records WITHOUT reversing the wallets and then
-        // deleting the invoice afterwards finds no ACTIVE record left to reverse,
-        // so the claw-back silently never happens. Each paid invoice is deleted
-        // first — through its own confirmation, which takes the teachers' share
-        // back — and deleting the emptied membership stays one click.
-        //
-        // (Until Dec 2026, invoices past the 7-day window took a "settled" path
-        // here that froze the rows and let the teachers keep the money. With no
-        // deadline any more, there is no settled money: every paid invoice
-        // reverses on delete.)
+        // Two kinds of paid invoice (Dec 2026, no claw-back deadline):
+        //  - RUNNING (covers this month or later): blocks. Deactivating the payout
+        //    rows WITHOUT reversing the wallets and deleting the invoice afterwards
+        //    finds no ACTIVE record left to reverse, so the claw-back silently never
+        //    happens. Each one is deleted first, through its own confirmation.
+        //  - FINISHED (every month is over): the delete goes through. The teachers
+        //    taught those months and keep the money; their rows are frozen, no
+        //    wallet moves, the invoices stay as history. This is how assistants
+        //    change a student's offer: delete the membership, create a new one
+        //    (the edit form only changes teachers — see update()).
         $block = $this->membershipDeleteBlock($membership, false);
 
         if ($block !== null) {
@@ -470,6 +482,33 @@ class MembershipController extends Controller
                 DB::rollBack();
 
                 return redirect()->back()->with('payment_notice', $block);
+            }
+
+            // Finished paid invoices: teachers keep the money, rows are frozen.
+            $kept = $this->finishedDeleteContext($membership);
+
+            if ($kept !== null) {
+                $kept['rows'] = (new TeacherMembershipPaymentService)->freezeFinishedPayouts($membership);
+                $kept['kept_total'] = round(array_sum(array_column($kept['rows'], 'kept')), 2);
+
+                $this->logActivity('deleted', $membership, $membership->toArray(), null, ['finished_delete' => [
+                    'membership_id' => $membership->id,
+                    'invoices' => $kept['invoices'],
+                    'rows_kept' => array_map(fn ($row) => [
+                        'record_id' => $row['record_id'],
+                        'teacher_id' => $row['teacher_id'],
+                        'invoice_id' => $row['invoice_id'],
+                        'kept' => $row['kept'],
+                    ], $kept['rows']),
+                ]]);
+
+                $membership->delete();
+
+                DB::commit();
+
+                return redirect()->back()
+                    ->with('success', 'Adhésion supprimée.')
+                    ->with('payment_notice', \App\Support\PaymentNotice::fromFinishedMembershipDelete($kept)->toArray());
             }
 
             // Log the activity before deletion
@@ -540,21 +579,35 @@ class MembershipController extends Controller
             ->filter(fn ($invoice) => round((float) ($invoice->amountPaid ?? 0), 2) > 0)
             ->values();
 
-        // Nothing paid anywhere: the delete may proceed. Anything else (a paid
-        // invoice, a stranded row on a trashed invoice, a row on an edited-down
-        // zero invoice) keeps the hard block.
-        if ($livePaidInvoices->isEmpty() && $paidRows->isEmpty()) {
+        // Finished paid invoices never block: the teachers keep that money and
+        // destroy() freezes their rows. What blocks is a paid invoice still
+        // running, or a paid row that is not on a finished paid invoice (a
+        // stranded row on a trashed invoice, a row on an edited-down zero invoice).
+        $runningPaid = $livePaidInvoices
+            ->filter(fn ($invoice) => TeacherMembershipPaymentService::isRunning($invoice))
+            ->values();
+
+        $finishedIds = $livePaidInvoices
+            ->reject(fn ($invoice) => TeacherMembershipPaymentService::isRunning($invoice))
+            ->map(fn ($invoice) => (int) $invoice->id)
+            ->all();
+
+        $stranded = $paidRows->reject(fn ($record) => in_array((int) $record->invoice_id, $finishedIds, true));
+
+        if ($runningPaid->isEmpty() && $stranded->isEmpty()) {
             return null;
         }
 
         $details = $livePaidInvoices->map(fn ($invoice) => [
             'label' => 'Facture n°'.$invoice->id,
             'value' => number_format((float) $invoice->amountPaid, 2, ',', ' ').' DH payés',
-            'note' => 'À supprimer d’abord',
+            'note' => TeacherMembershipPaymentService::isRunning($invoice)
+                ? 'À supprimer d’abord (mois en cours)'
+                : 'Conservée (mois terminés)',
         ])->all();
 
-        $messages = $livePaidInvoices->isNotEmpty()
-            ? ['Cette adhésion porte '.$livePaidInvoices->count().' facture(s) payée(s). Supprimez chaque facture d’abord (la reprise sur le portefeuille des enseignants vous sera demandée à ce moment-là), puis supprimez l’adhésion.']
+        $messages = $runningPaid->isNotEmpty()
+            ? ['Cette adhésion porte '.$runningPaid->count().' facture(s) payée(s) pour le mois en cours ou à venir. Supprimez ces factures d’abord (la reprise sur le portefeuille des enseignants vous sera demandée à ce moment-là), puis supprimez l’adhésion. Les factures des mois terminés sont conservées : les enseignants gardent ce qui leur a été versé.']
             : ['Des versements déjà effectués aux enseignants restent liés à cette adhésion (factures annulées ou montants ajustés). Régularisez-les manuellement avant de supprimer l’adhésion.'];
 
         return \App\Support\PaymentNotice::error(
@@ -562,6 +615,37 @@ class MembershipController extends Controller
             $messages,
             $details
         )->toArray();
+    }
+
+    /**
+     * The finished paid invoices a membership delete keeps as history, or null
+     * when nothing paid is left (the plain delete path). Only reached after
+     * membershipDeleteBlock() passed, so every paid invoice here is finished.
+     *
+     * @return array{invoices: array<int, array<string, mixed>>}|null
+     */
+    private function finishedDeleteContext(Membership $membership): ?array
+    {
+        $invoices = $membership->invoices()->lockForUpdate()->get()
+            ->filter(fn ($invoice) => round((float) ($invoice->amountPaid ?? 0), 2) > 0)
+            ->map(fn ($invoice) => [
+                'id' => $invoice->id,
+                'amount_paid' => round((float) $invoice->amountPaid, 2),
+            ])
+            ->values()
+            ->all();
+
+        $hasPaidRows = \App\Models\TeacherMembershipPayment::where('membership_id', $membership->id)
+            ->where('is_active', true)
+            ->lockForUpdate()
+            ->get()
+            ->contains(fn ($record) => round((float) ($record->total_paid_to_teacher ?? 0), 2) > 0);
+
+        if ($invoices === [] && ! $hasPaidRows) {
+            return null;
+        }
+
+        return ['invoices' => $invoices];
     }
 
     /**

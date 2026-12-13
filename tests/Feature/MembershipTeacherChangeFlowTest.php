@@ -180,8 +180,10 @@ test('changing the offer without fixing the teachers is blocked and names the su
 
     $notice = session('payment_notice');
 
+    // Dec 2026: a billed membership's offer cannot change at all (delete +
+    // create instead), so the offer lock answers before the subject check.
     expect($notice['tone'] ?? null)->toBe('error')
-        ->and(implode(' ', $notice['messages'] ?? []))->toContain('Math')
+        ->and($notice['title'] ?? null)->toBe('Offre non modifiable')
         ->and((int) $membership->fresh()->offer_id)->toBe((int) $offer->id, 'Offer change not saved.');
 });
 

@@ -255,6 +255,51 @@ class PaymentNotice
     }
 
     /** Recorded with the confirmation (WalletImpact::auditTrail) — said up front. */
+    /**
+     * Membership deleted while it still had paid invoices for FINISHED months:
+     * the teachers keep that money (no wallet moved), the invoices stay as
+     * history. Invoice totals are cashier data, visible to every role; the
+     * per-teacher kept amounts are payroll, admin only.
+     */
+    public static function fromFinishedMembershipDelete(array $kept): self
+    {
+        $admin = self::canSeeTeacherAmounts();
+
+        $details = [];
+        foreach ($kept['invoices'] ?? [] as $invoice) {
+            $details[] = [
+                'label' => 'Facture n°'.$invoice['id'],
+                'value' => number_format((float) $invoice['amount_paid'], 2, ',', ' ').' DH payés',
+                'note' => 'Conservée (mois terminés)',
+            ];
+        }
+
+        if ($admin) {
+            foreach ($kept['rows'] ?? [] as $row) {
+                if (round((float) ($row['kept'] ?? 0), 2) <= 0) {
+                    continue;
+                }
+                $details[] = [
+                    'label' => trim(($row['teacher_name'] ?? '').' — '.($row['subject'] ?? '')),
+                    'value' => number_format((float) $row['kept'], 2, ',', ' ').' DH',
+                    'note' => 'Gardé par l’enseignant',
+                ];
+            }
+        }
+
+        return new self(
+            self::TONE_SUCCESS,
+            'Adhésion supprimée',
+            [
+                'Les factures des mois terminés sont conservées comme historique : les enseignants gardent ce qui leur a été versé, aucun portefeuille n’a changé.',
+                'Pour changer d’offre, créez maintenant la nouvelle adhésion.',
+            ],
+            $details,
+            [],
+            $admin && ($kept['rows'] ?? []) !== [] ? self::ADMIN_ONLY_NOTE : null,
+        );
+    }
+
     public const RESPONSIBILITY_LINE = 'En confirmant, cette action est enregistrée à votre nom.';
 
     /**

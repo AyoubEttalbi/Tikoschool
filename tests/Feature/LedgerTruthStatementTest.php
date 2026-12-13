@@ -277,10 +277,17 @@ test('a late swap on a running invoice moves the month to the replacement', func
     expectLedgerTruth($this);
 });
 
-test('the offer changes to another subject on a running invoice: the old subject gives back, the new one is paid, never both', function () {
+test('the offer of a billed membership cannot change: nothing moves (Dec 2026 — delete + create instead)', function () {
     Carbon::setTestNow('2026-10-01 10:00:00');
     $f = statementSwapFixture();
     $newOffer = Offer::factory()->create(['price' => 300.0, 'subjects' => ['Math', 'SVT'], 'percentage' => ['Math' => 20, 'SVT' => 20]]);
+
+    $before = [
+        round((float) $f['removed']->fresh()->wallet, 2),
+        round((float) $f['kept']->fresh()->wallet, 2),
+        round((float) $f['replacement']->fresh()->wallet, 2),
+        TeacherWalletEntry::count(),
+    ];
 
     Carbon::setTestNow('2026-10-05 10:00:00');
     statementChangeTeachers($this, $f, [
@@ -288,12 +295,14 @@ test('the offer changes to another subject on a running invoice: the old subject
         ['teacherId' => $f['replacement']->id, 'subject' => 'SVT', 'amount' => 60],
     ], $newOffer);
 
-    $held = round((float) TeacherWalletEntry::where('invoice_id', $f['invoice']->id)->whereNotIn('reason', ['payout'])->sum('amount'), 2);
-
-    expect(round((float) $f['removed']->fresh()->wallet, 2))->toBe(0.0, 'The PC teacher gives the month back.')
-        ->and(round((float) $f['replacement']->fresh()->wallet, 2))->toBe(60.0, 'The SVT teacher is paid.')
-        ->and(round((float) $f['kept']->fresh()->wallet, 2))->toBe(60.0)
-        ->and($held)->toBeLessThanOrEqual(300.0);
+    expect(session('payment_notice')['title'] ?? null)->toBe('Offre non modifiable')
+        ->and((int) $f['membership']->fresh()->offer_id)->toBe((int) $f['offer']->id)
+        ->and([
+            round((float) $f['removed']->fresh()->wallet, 2),
+            round((float) $f['kept']->fresh()->wallet, 2),
+            round((float) $f['replacement']->fresh()->wallet, 2),
+            TeacherWalletEntry::count(),
+        ])->toBe($before);
 
     expectLedgerTruth($this);
 });

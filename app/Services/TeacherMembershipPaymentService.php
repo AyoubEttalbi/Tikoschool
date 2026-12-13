@@ -2475,6 +2475,66 @@ class TeacherMembershipPaymentService
     }
 
     /**
+     * Membership delete, finished invoices only (Dec 2026 — replaces the old
+     * 7-day "settled" path): the teachers taught those months, so they keep what
+     * they were paid. Their payout rows are frozen (deactivated, queue emptied),
+     * NO ledger row is written, and the paid invoices stay as financial history.
+     *
+     * Fails closed: a row on a paid invoice that is still running must go through
+     * its own invoice delete (which takes the money back with a confirmation) —
+     * the controller's block guarantees that, this guard makes sure of it.
+     *
+     * @return array<int, array<string, mixed>> one entry per frozen row
+     */
+    public function freezeFinishedPayouts(Membership $membership): array
+    {
+        $summary = [];
+
+        $rows = TeacherMembershipPayment::where('membership_id', $membership->id)
+            ->where('is_active', true)
+            ->lockForUpdate()
+            ->get();
+
+        $teachers = Teacher::whereIn('id', $rows->pluck('teacher_id')->unique())->get()->keyBy('id');
+
+        foreach ($rows as $record) {
+            $invoice = $record->invoice_id ? Invoice::find($record->invoice_id) : null;
+
+            if ($invoice && round((float) ($invoice->amountPaid ?? 0), 2) > 0 && self::isRunning($invoice)) {
+                throw new \LogicException("Refusing to freeze running invoice {$invoice->id}");
+            }
+
+            $kept = round((float) ($record->total_paid_to_teacher ?? 0), 2);
+
+            $record->update([
+                'is_active' => false,
+                'months_rest_not_paid_yet' => [],
+            ]);
+
+            Log::info('Froze teacher payout record on membership delete (finished invoice): no wallet movement', [
+                'record_id' => $record->id,
+                'teacher_id' => $record->teacher_id,
+                'membership_id' => $membership->id,
+                'invoice_id' => $record->invoice_id,
+                'kept_amount' => $kept,
+            ]);
+
+            $teacher = $teachers->get($record->teacher_id);
+
+            $summary[] = [
+                'record_id' => $record->id,
+                'teacher_id' => $record->teacher_id,
+                'teacher_name' => $teacher ? trim($teacher->first_name.' '.$teacher->last_name) : '',
+                'subject' => $record->teacher_subject,
+                'invoice_id' => $record->invoice_id,
+                'kept' => $kept,
+            ];
+        }
+
+        return $summary;
+    }
+
+    /**
      * Whether an invoice still covers the current month or a later one.
      *
      * Decides which invoices a "from this month" membership change touches: on a

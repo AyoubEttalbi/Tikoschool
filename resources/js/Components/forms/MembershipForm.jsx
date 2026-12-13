@@ -51,6 +51,15 @@ const MembershipForm = ({
     });
     const teachersWatch = watch("teachers");
 
+    // Once a membership has invoices its offer is fixed: each invoice keeps its
+    // own offer, and the database refuses to edit an invoice whose offer no
+    // longer matches the membership. Changing offer = delete + create new.
+    // The server enforces the same rule.
+    const offerLocked =
+        type === "update" &&
+        Array.isArray(data?.invoices) &&
+        data.invoices.length > 0;
+
     // Initialize form values when editing
     // didInit: the effect below must run ONCE. Refs arrive async and parents
     // re-render with new array identities — a second run would reset() away the
@@ -217,7 +226,7 @@ const MembershipForm = ({
 
     // Handle membership deletion
     const handleDelete = () => {
-        if (confirm("Êtes-vous sûr de vouloir supprimer cette adhésion ? Si elle a des factures payées, supprimez d'abord ces factures (la reprise sur le portefeuille des enseignants vous sera demandée).")) {
+        if (confirm("Êtes-vous sûr de vouloir supprimer cette adhésion ? Les factures des mois terminés sont conservées (les enseignants gardent leur argent). Une facture payée pour le mois en cours doit être supprimée d'abord.")) {
             router.delete(`/memberships/${data.id}`, {
                 onSuccess: () => setOpen(false),
                 onError: (errors) => console.error("Delete failed:", errors),
@@ -244,8 +253,9 @@ const MembershipForm = ({
                 </label>
                 <select
                     onChange={handleOfferChange}
-                    className="w-full px-4 py-2 border rounded-md"
+                    className="w-full px-4 py-2 border rounded-md disabled:bg-gray-100 disabled:text-gray-600"
                     value={selectedOffer?.id || ""}
+                    disabled={offerLocked}
                 >
                     <option value="">Sélectionner une offre</option>
                     {selectedOffer != null &&
@@ -263,6 +273,14 @@ const MembershipForm = ({
                         >{`${offer.offer_name} - ${offer.price} DH`}</option>
                     ))}
                 </select>
+                {offerLocked && (
+                    <p className="mt-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-3 py-2">
+                        Cette adhésion a déjà des factures : seuls les
+                        enseignants peuvent être modifiés. Pour changer
+                        d'offre, supprimez l'adhésion puis créez-en une
+                        nouvelle.
+                    </p>
+                )}
             </div>
             {/* Teacher Selection for Each Subject */}
             {selectedSubjects.length > 0 && (

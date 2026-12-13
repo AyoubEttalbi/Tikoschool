@@ -174,7 +174,7 @@ test('settled old-level teacher swap re-points without moving wallets', function
         ->and((float) $replacement->fresh()->wallet)->toBe(100.0, 'The replacement is paid the running month once.');
 });
 
-test('fresh old-level offer switch reprocesses at the new percentages', function () {
+test('an old-level offer switch on a billed membership is refused: delete + create instead', function () {
     $f = makeLevelChangedScenario();
     extract($f);
 
@@ -198,11 +198,11 @@ test('fresh old-level offer switch reprocesses at the new percentages', function
         'payload' => $payload,
     ])->assertRedirect();
 
-    // 100 taken back at the old rate, then the same 200 DH the student paid is
-    // re-split at the new rate: 100% x 200 = 200. The payout follows money
-    // actually received, never the new offer's sticker price (300).
-    expect((int) $membership->fresh()->offer_id)->toBe((int) $newOffer->id)
-        ->and((float) $teacher->fresh()->wallet)->toBe(200.0, 'Reprocessed at the new offer rate on money received.');
+    // Dec 2026: the offer of a membership with invoices is fixed (each invoice
+    // keeps its own offer; the DB triggers refuse a mismatch). Nothing moves.
+    expect(session('payment_notice')['title'] ?? null)->toBe('Offre non modifiable')
+        ->and((int) $membership->fresh()->offer_id)->not->toBe((int) $newOffer->id)
+        ->and((float) $teacher->fresh()->wallet)->toBe(100.0, 'No money moved.');
 });
 
 test('past-school-year memberships are flagged historical, current ones are not', function () {

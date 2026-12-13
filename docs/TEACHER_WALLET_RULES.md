@@ -93,7 +93,7 @@ Because the dialog and the action are the same code, they cannot disagree.
 |---|---|---|
 | Delete a paid invoice | « Supprimer cette facture ? » → « Supprimer et reprendre » | `confirm_wallet_debit` |
 | Edit an invoice so teachers get less (amount paid lowered, month removed) | « Enregistrer cette modification ? » → « Enregistrer et reprendre » | `confirm_wallet_debit` |
-| Change a membership's teachers / offer / student when money is paid | « Correction ou changement d'enseignant ? » (two buttons, §2.4) | `confirm_teachers_change` + `change_mode` |
+| Change a membership's teachers / student when money is paid (the offer is locked once there is an invoice, §2.6) | « Correction ou changement d'enseignant ? » (two buttons, §2.4) | `confirm_teachers_change` + `change_mode` |
 | Delete / edit that moves no teacher money | none — works as before | — |
 
 **Who sees what**
@@ -125,16 +125,38 @@ the same thing (only the current month is billed) a single « Confirmer la
 modification » button is shown. A confirm without a valid `change_mode` is treated
 as unconfirmed (the dialog is shown again — the system never guesses).
 
-The same choice applies to an offer change (wrong offer entered vs. new offer from
-now on).
+The offer is **not** part of this choice any more: once a membership has an
+invoice its offer is locked (§2.6).
 
-### 2.5 Deleting a membership
+### 2.5 Deleting a membership (changed 13 Dec 2026, after client feedback)
 
-A membership that still holds teacher money (a paid live invoice, or an active
-payout record holding money) **cannot be deleted**. Delete each paid invoice first —
-each one through its own confirmation, which takes the money back — then the
-emptied membership deletes in one click. (The old "settled delete", which froze
-the records and let teachers keep money older than 7 days, is gone.)
+What decides is the **month** of each paid invoice, never its age:
+
+| Paid invoice | On membership delete |
+|---|---|
+| **Running** — covers the current month or later (`isRunning()`) | **Blocks.** Delete that invoice first (its popup takes the teachers' share back), then the membership. |
+| **Finished** — every month is over | **Does not block.** The teachers taught those months and keep the money: their payout rows are frozen (deactivated, queue emptied), **no wallet moves**, the invoices stay as history. Success popup « Adhésion supprimée » lists the kept invoices (teacher amounts admin-only); the activity log carries `finished_delete` with the kept amounts. |
+| A paid payout row not on a live finished paid invoice (row on a trashed invoice, invoice edited down to 0) | **Blocks** — « régularisez manuellement ». |
+
+Why: this is how assistants change a student's offer — delete the membership,
+create a new one with the new offer. The first version of this change (10 Dec)
+blocked every paid invoice, which made that impossible (client voice note, 12 Dec).
+
+Note: a kept finished invoice deleted *later* finds no active payout row, so it
+takes nothing back (the teachers already kept it when the membership was deleted).
+
+### 2.6 The offer is locked once a membership has an invoice
+
+The membership edit changes **teachers only**. Each invoice stores its own
+`offer_id`, and the DB triggers `check_offer_consistency_before_insert/update`
+require it to equal the membership's offer: switching the membership's offer made
+every later edit of its old invoices fail with a database error. So:
+
+- the edit form greys out the offer select with a note when the membership has
+  invoices; the server refuses it too (« Offre non modifiable »);
+- a membership with no invoice yet can still change offer freely (no money, no
+  invoice to break);
+- **to change offer: delete the membership (§2.5), create a new one.**
 
 Deleting a **student** is a soft delete and moves no money (unchanged).
 
@@ -157,6 +179,17 @@ Examples use 1-month invoices.
 | One teacher teaching two subjects | Both subject records reversed. |
 | Invoice billed in advance (future month) | Nothing credited yet → nothing taken; queued month cancelled, the cron never pays it. |
 | Same invoice deleted twice / double click | Second time moves nothing (ledger-truth cap + idempotency). |
+
+### Membership delete / offer change (today = 5 October)
+
+| Scenario | Result |
+|---|---|
+| Paid August invoice only | Deleted. Teacher keeps August; invoice kept as history. |
+| Paid August + paid October | Blocked: October « À supprimer d'abord », August « Conservée ». Delete October (popup, money back), then the membership. |
+| Paid October only | Blocked until October is deleted. |
+| Nothing paid | Deleted directly. |
+| Edit: change the offer, membership has invoices | Refused, « Offre non modifiable » — delete + create instead. |
+| Edit: change the offer, no invoice yet | Saved. |
 | Old record deactivated while still holding money | Reported as « à régulariser » — never debited automatically. |
 
 ### Invoice edit
@@ -195,6 +228,8 @@ the membership's new teacher — otherwise September would be paid twice
 | 5 | A teacher swap could only mean one thing; a wrong-teacher correction on finished months left the money with the wrong teacher. | Correction / from-this-month choice (§2.4). |
 | 6 | After a swap, editing an old finished invoice paid the **new** teacher for a month the old one taught (subject paid twice). | The teacher holding that month is settled instead (`teachersForInvoice()`). |
 | 7 | The dialog's close button read « J'ai compris » even when it meant "cancel". | « Annuler » whenever there is something to confirm. |
+| 8 | (13 Dec, Tikoschool, after the 10 Dec deploy) A membership with any paid invoice could not be deleted, so assistants could no longer change a student's offer (delete + create). | Finished months no longer block (§2.5). |
+| 9 | Changing a billed membership's offer in the edit left its invoices on the old offer; the DB triggers then refused every later edit of those invoices. | Offer locked once there is an invoice (§2.6). |
 
 ### Centre Red City only (its engine is the 361f140 one — the newer ledger-truth engine was rolled back on 5 Nov 2026)
 
@@ -212,9 +247,8 @@ Tikoschool already had C1–C5 behaviour through its ledger-truth engine.
 
 ## 5. Known limits / open decisions
 
-- **Offer change + "from this month", then editing an old invoice:** the old
-  invoice is re-rated with the new offer's percentage for the teacher who taught
-  it. Rare; needs a product decision if it matters.
+- ~~Offer change + "from this month", then editing an old invoice re-rated it~~ —
+  gone: the offer of a billed membership can no longer change (§2.6).
 - **Historical data is not rewritten.** Invoices deleted past the old 7-day window
   keep their outcome (statement status `kept_deleted`), and records deactivated
   with money still show « à régulariser » if their invoice is deleted.
@@ -234,8 +268,10 @@ Tikoschool already had C1–C5 behaviour through its ledger-truth engine.
   the invoices the mode covers (`TeacherMembershipPaymentService::invoicesForChange()`),
   re-point the membership, reprocess exactly those invoices. Used twice per edit
   (simulation, then for real).
-- Do not reintroduce a time window anywhere in the reversal path. Do not reintroduce
-  a "settled" membership delete.
+- Do not reintroduce a time window anywhere in the reversal path. The membership
+  delete keeps finished months by **month** (`isRunning()`), never by payment age —
+  `TeacherMembershipPaymentService::freezeFinishedPayouts()` refuses a running
+  invoice even if a caller skips the block.
 - Tests: `MembershipChangeModeTest`, `PaymentNoticeDeliveryTest`,
   `PaymentScenarioInvoiceDeletionTest`, `MembershipDeleteMoneyTest`,
   `LedgerTruthTeacherSwapTest` / `LedgerTruthStatementTest` (Tikoschool),
