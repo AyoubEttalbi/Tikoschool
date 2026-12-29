@@ -8,8 +8,12 @@ FROM node:20-alpine
 WORKDIR /gateway
 
 # Dependencies first, so an edit to gateway.mjs does not reinstall Baileys.
-COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund
+#
+# `npm ci` with the lock file, never `npm install`: Baileys follows WhatsApp's protocol and
+# changes often. Without the lock, rebuilding for an unrelated fix would have moved the
+# school from 7.0.0-rc14 to 7.3.1 untested. Upgrade it on purpose, with a phone at hand.
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund
 
 COPY gateway.mjs connection.mjs ./
 
