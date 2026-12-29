@@ -3,6 +3,8 @@
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
+use Illuminate\Http\Request;
+use Symfony\Component\HttpFoundation\Response;
 
 return Application::configure(basePath: dirname(__DIR__))
     ->withRouting(
@@ -33,7 +35,31 @@ return Application::configure(basePath: dirname(__DIR__))
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions) {
-        //
+        /*
+         * An expired page recovers by itself instead of showing « 419 PAGE EXPIRED ».
+         *
+         * The security token of an open tab goes stale when the session ends elsewhere: two
+         * hours idle, a logout in another tab, or a logout whose answer never reached the
+         * browser (29 Dec 2026: five refused logins in a row, and nothing on that screen
+         * says that reloading is the cure). Going back renders the page again, which hands
+         * the browser a fresh token; the user only has to repeat the click.
+         *
+         * Nothing is accepted that was refused before: the request is still NOT executed.
+         * Plain API calls keep their 419, since a redirect would look like success to them.
+         */
+        $exceptions->respond(function (Response $response, \Throwable $e, Request $request) {
+            if ($response->getStatusCode() !== 419) {
+                return $response;
+            }
+
+            if ($request->expectsJson() && ! $request->hasHeader('X-Inertia')) {
+                return $response;
+            }
+
+            $message = 'La page avait expiré. Elle vient d\'être actualisée : veuillez réessayer.';
+
+            return redirect()->back(303)->with(['status' => $message, 'error' => $message]);
+        });
     })
     ->withSchedule(function (\Illuminate\Console\Scheduling\Schedule $schedule) {
         // Carries a scheduled task's failure out of the process.

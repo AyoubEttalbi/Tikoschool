@@ -630,19 +630,22 @@ class TeacherController extends Controller
                 'user_email' => $teacherUser ? $teacherUser->email : null,
             ]);
 
-            // Check if any recurring transactions have been paid this month
-            $currentMonth = now()->format('Y-m');
-            $startDate = \Carbon\Carbon::parse($currentMonth.'-01')->startOfMonth();
-            $endDate = \Carbon\Carbon::parse($currentMonth.'-01')->endOfMonth();
+            // Which recurring payments already have their one-time payment this month: asked
+            // once, instead of one LIKE scan of the transactions table per recurring row
+            // (and it used to run twice over the same rows).
+            $paidRecurringIds = \App\Models\Transaction::where('is_recurring', 0)
+                ->where('description', 'like', '%(Recurring payment from #%')
+                ->whereBetween('payment_date', [now()->startOfMonth(), now()->endOfMonth()])
+                ->pluck('description')
+                ->flatMap(function ($description) {
+                    preg_match_all('/\(Recurring payment from #(\d+)\)/i', $description, $found);
+
+                    return $found[1];
+                })
+                ->flip();
 
             foreach ($recurringTransactions as $transaction) {
-                // Check if a corresponding one-time transaction exists for this month
-                $isPaidThisMonth = \App\Models\Transaction::where('is_recurring', 0)
-                    ->where('description', 'like', '%(Recurring payment from #'.$transaction->id.')%')
-                    ->whereBetween('payment_date', [$startDate, $endDate])
-                    ->exists();
-
-                $transaction->paid_this_month = $isPaidThisMonth;
+                $transaction->paid_this_month = $paidRecurringIds->has($transaction->id);
             }
 
             // Get all transactions (recurring and one-time) for this teacher
@@ -658,18 +661,9 @@ class TeacherController extends Controller
                 'transaction_user_ids' => $transactions->pluck('user_id')->unique()->toArray(),
             ]);
 
-            // Mark recurring transactions as paid_this_month if a corresponding one-time payment exists
-            $currentMonth = now()->format('Y-m');
-            $startDate = \Carbon\Carbon::parse($currentMonth.'-01')->startOfMonth();
-            $endDate = \Carbon\Carbon::parse($currentMonth.'-01')->endOfMonth();
-
             foreach ($transactions as $transaction) {
                 if ($transaction->is_recurring) {
-                    $isPaidThisMonth = \App\Models\Transaction::where('is_recurring', 0)
-                        ->where('description', 'like', '%(Recurring payment from #'.$transaction->id.')%')
-                        ->whereBetween('payment_date', [$startDate, $endDate])
-                        ->exists();
-                    $transaction->paid_this_month = $isPaidThisMonth;
+                    $transaction->paid_this_month = $paidRecurringIds->has($transaction->id);
                 }
             }
 

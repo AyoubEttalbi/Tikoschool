@@ -114,6 +114,42 @@ class WhatsAppGateway
         };
     }
 
+    /**
+     * Why the gateway cannot hold its connection, or null when it can.
+     *
+     * A gateway that reconnects in a loop answers « open » half of the time, so its state
+     * alone looks healthy. For 27 hours on 28-29 Dec 2026 it did exactly that while eating
+     * the server's only CPU. The gateway now reports its consecutive failures; five in a row
+     * is well past an ordinary drop.
+     */
+    public static function instability(): ?string
+    {
+        if (config('whatsapp.driver') !== 'evolution') {
+            return null;
+        }
+
+        try {
+            $health = Http::timeout(5)->acceptJson()
+                ->get(rtrim(config('whatsapp.evolution.base_url'), '/').'/health')
+                ->json();
+        } catch (\Throwable) {
+            // Unreachable is state()'s news to report, not this one's.
+            return null;
+        }
+
+        $failures = (int) ($health['failures'] ?? 0);
+        $code = $health['lastCode'] ?? null;
+
+        if ($code === 440) {
+            return 'The WhatsApp session is open in another place (code 440). Unlink and re-link '
+                .'the phone from the Notifications page.';
+        }
+
+        return $failures >= 5
+            ? "The WhatsApp gateway failed to stay connected {$failures} times in a row (last code ".($code ?? 'none').').'
+            : null;
+    }
+
     /** Drop the cached answer — after a connect or disconnect, so the UI is not stale. */
     public static function forget(): void
     {

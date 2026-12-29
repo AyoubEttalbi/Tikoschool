@@ -46,11 +46,19 @@ parent in the school from the school's own number, and `/qr.json` hands out the 
 that links a new device to that account. Do not bind it to a public interface; reach it
 from the app over localhost or a private compose network.
 
+**Only one connection may exist, ever.** WhatsApp closes the older of two connections that
+share a session (code 440). On 28 Dec 2026 a double click on « Connecter » opened two sockets
+here; they evicted each other ~900 times an hour and took the whole server down with them.
+All connection rules now live in `connection.mjs` and `npm test` replays that incident.
+Never open a socket anywhere else, and never run two gateways on one `AUTH_DIR`.
+
+Deploying: copy **both** `gateway.mjs` and `connection.mjs`, then restart the service.
+
 ## Endpoints
 
 | | |
 |---|---|
-| `GET /health` | `{state, instance, hasQr}` — no auth, no secrets |
+| `GET /health` | `{state, instance, hasQr, lastCode, failures, retryInSeconds}` — no auth, no secrets |
 | `GET /qr` | HTML page with the QR, self-refreshing |
 | `GET /qr.json` | `{state, qr}` — **requires `apikey`**, used by the admin screen |
 | `POST /message/sendText/{instance}` | `{number, text}` — requires `apikey` |

@@ -1,5 +1,5 @@
 import { Link, router, usePage } from "@inertiajs/react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import DashboardLayout from "@/Layouts/DashboardLayout";
 import Pagination from "@/Components/Pagination";
 import {
@@ -275,7 +275,14 @@ function GatewayStrip({ gateway, queue, service, heldCount }) {
      * case on purpose (the stored credentials are dead), so the state sat at "Déconnectée"
      * with no code and no control, and the only recovery was redeploying the container.
      */
+    // `busy` disables the button only on the next render, and used to end with the request:
+    // for two more seconds the strip still said « Déconnectée » over an active button, which
+    // invites the second click. The ref blocks the same instant; both stay on until the
+    // strip has been refreshed.
+    const connecting = useRef(false);
     const connect = () => {
+        if (connecting.current) return;
+        connecting.current = true;
         setBusy(true);
         router.post(
             route("notifications.connect"),
@@ -283,11 +290,20 @@ function GatewayStrip({ gateway, queue, service, heldCount }) {
             {
                 preserveScroll: true,
                 onFinish: () => {
-                    setBusy(false);
                     // A code takes a few seconds to negotiate; the poll below is on an 8s
                     // cycle, and waiting a whole cycle after clicking reads as nothing
                     // having happened.
-                    setTimeout(() => router.reload({ only: ["gateway"] }), 2500);
+                    setTimeout(
+                        () =>
+                            router.reload({
+                                only: ["gateway"],
+                                onFinish: () => {
+                                    connecting.current = false;
+                                    setBusy(false);
+                                },
+                            }),
+                        2500,
+                    );
                 },
             },
         );

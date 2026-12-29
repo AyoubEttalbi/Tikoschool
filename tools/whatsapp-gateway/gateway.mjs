@@ -16,11 +16,11 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import makeWASocket, {
   useMultiFileAuthState,
-  DisconnectReason,
   fetchLatestBaileysVersion,
 } from '@whiskeysockets/baileys';
 import qrcode from 'qrcode-terminal';
 import QRImage from 'qrcode';
+import { createConnection } from './connection.mjs';
 
 /*
  * Fall back to the application's own EVOLUTION_API_KEY when GATEWAY_API_KEY is not set.
@@ -58,20 +58,18 @@ const DRY_RUN = process.env.DRY_RUN === '1';
 
 mkdirSync(AUTH_DIR, { recursive: true });
 
-let sock = null;
-let state = DRY_RUN ? 'open' : 'connecting';
-let lastQr = null;
+/*
+ * WhatsApp's protocol version, asked once and remembered. It used to be fetched from the
+ * internet on every single reconnect, which made each retry slower and one more thing that
+ * could fail.
+ */
+let version = null;
 
-async function connect() {
-  if (DRY_RUN) {
-    console.log('[wa] DRY_RUN — no WhatsApp connection, sends are accepted and discarded');
-    return;
-  }
-
+async function openSocket({ onUpdate, isCurrent }) {
   const { state: auth, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  version ??= (await fetchLatestBaileysVersion()).version;
 
-  sock = makeWASocket({
+  const sock = makeWASocket({
     version,
     auth,
     // Never mark the school's account as online: it would make staff phones show the
@@ -80,31 +78,27 @@ async function connect() {
     syncFullHistory: false,
   });
 
-  sock.ev.on('creds.update', saveCreds);
-
-  sock.ev.on('connection.update', (u) => {
-    if (u.qr) {
-      lastQr = u.qr;
-      state = 'qr';
-      console.log('\n[wa] Scan this with the school phone: WhatsApp > Linked devices\n');
-      qrcode.generate(u.qr, { small: true });
-    }
-
-    if (u.connection === 'open') {
-      state = 'open';
-      lastQr = null;
-      console.log('[wa] connected as', sock?.user?.id);
-    }
-
-    if (u.connection === 'close') {
-      const code = u.lastDisconnect?.error?.output?.statusCode;
-      const loggedOut = code === DisconnectReason.loggedOut;
-      state = loggedOut ? 'logged_out' : 'connecting';
-      console.log('[wa] closed, code', code, loggedOut ? '(logged out — delete auth dir and re-scan)' : '(reconnecting)');
-      if (!loggedOut) setTimeout(connect, 3000);
-    }
+  // A dropped socket must not write its credentials over the ones that replaced them.
+  sock.ev.on('creds.update', () => {
+    if (isCurrent()) return saveCreds();
   });
+  sock.ev.on('connection.update', onUpdate);
+
+  return sock;
 }
+
+// Every rule about when to connect, reconnect or give up lives in connection.mjs.
+const wa = createConnection({
+  openSocket,
+  clearAuth: clearAuthDir,
+  onQr: (qr) => {
+    console.log('\n[wa] Scan this with the school phone: WhatsApp > Linked devices\n');
+    qrcode.generate(qr, { small: true });
+  },
+});
+
+const status = () =>
+  DRY_RUN ? { state: 'open', qr: null, lastCode: null, failures: 0, retryInSeconds: null } : wa.status();
 
 /*
  * Empty the credentials directory WITHOUT removing the directory itself.
@@ -121,33 +115,6 @@ function clearAuthDir() {
   for (const entry of readdirSync(AUTH_DIR)) {
     rmSync(join(AUTH_DIR, entry), { recursive: true, force: true });
   }
-}
-
-/*
- * Tear the session down and start a fresh one.
- *
- * `wipeCreds` is the whole difference between "try again" and "pair a new phone".
- * WhatsApp revokes the pairing on a logged_out close, so the credentials left on disk are
- * dead: connect() with them still present fails the same way forever, which is exactly how
- * this gateway ended up parked in logged_out with no QR and no way out short of a redeploy.
- * Wiping is destructive, so it happens only when the credentials are already known dead.
- */
-async function restart({ wipeCreds }) {
-  try {
-    sock?.end?.(undefined);
-  } catch {
-    // Already gone. The point is only that the old socket stops competing with the new one.
-  }
-
-  sock = null;
-  lastQr = null;
-
-  if (wipeCreds) {
-    clearAuthDir();
-  }
-
-  state = 'connecting';
-  await connect();
 }
 
 const json = (res, code, body) => {
@@ -175,7 +142,9 @@ const server = createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
 
   if (req.method === 'GET' && url.pathname === '/health') {
-    return json(res, 200, { state, instance: INSTANCE, hasQr: Boolean(lastQr) });
+    const { state, qr, lastCode, failures, retryInSeconds } = status();
+
+    return json(res, 200, { state, instance: INSTANCE, hasQr: Boolean(qr), lastCode, failures, retryInSeconds });
   }
 
   /*
@@ -188,6 +157,7 @@ const server = createServer(async (req, res) => {
   if (req.method === 'GET' && url.pathname === '/qr.json') {
     if (req.headers.apikey !== API_KEY) return json(res, 401, { message: 'bad apikey' });
 
+    const { state, qr: lastQr } = status();
     const payload = { state, instance: INSTANCE, qr: null };
     if (state !== 'open' && lastQr) {
       payload.qr = await QRImage.toDataURL(lastQr, { width: 320, margin: 2 });
@@ -199,6 +169,7 @@ const server = createServer(async (req, res) => {
   // The QR as a scannable image, refreshed on its own because WhatsApp expires each code
   // after about twenty seconds. Open it in a browser and point the phone at the screen.
   if (req.method === 'GET' && url.pathname === '/qr') {
+    const { state, qr: lastQr } = status();
     if (state === 'open') {
       res.writeHead(200, { 'content-type': 'text/html' });
       return res.end('<body style="font:16px sans-serif;padding:2rem">Already connected. Nothing to scan.</body>');
@@ -230,22 +201,16 @@ const server = createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/logout') {
     if (req.headers.apikey !== API_KEY) return json(res, 401, { message: 'bad apikey' });
 
-    try {
-      if (sock) await sock.logout();
-    } catch (e) {
-      // Already unlinked from the phone side. Still clear the local state below.
-      console.log('[wa] logout returned', e?.message);
-    }
+    if (DRY_RUN) return json(res, 200, { state: 'open' });
 
     try {
-      await restart({ wipeCreds: true });
+      const { state } = await wa.logout();
+      console.log('[wa] logged out — a new QR will follow');
+
+      return json(res, 200, { state });
     } catch (e) {
       return json(res, 500, { message: 'could not restart after logout: ' + e.message });
     }
-
-    console.log('[wa] logged out — a new QR will follow');
-
-    return json(res, 200, { state });
   }
 
   /*
@@ -255,25 +220,22 @@ const server = createServer(async (req, res) => {
    * nothing to click: once WhatsApp revoked the pairing, the gateway sat in logged_out
    * forever — no QR, no reconnect, no recovery short of redeploying the container.
    *
-   * Credentials are wiped ONLY when they are already dead. From any other state this is
-   * just "drop the half-open socket and try again", which must not cost a working session.
+   * Safe to call twice: a request that arrives while a session is already being opened joins
+   * it. That was not always so — see connection.mjs for what a double click used to cost.
    */
   if (req.method === 'POST' && url.pathname === '/connect') {
     if (req.headers.apikey !== API_KEY) return json(res, 401, { message: 'bad apikey' });
 
-    if (state === 'open') {
-      return json(res, 200, { state, message: 'already connected' });
-    }
+    if (DRY_RUN) return json(res, 200, { state: 'open', message: 'already connected' });
 
     try {
-      await restart({ wipeCreds: state === 'logged_out' });
+      const { state, joined } = await wa.requestConnect();
+      console.log(joined ? `[wa] connect requested — already ${state}` : '[wa] reconnect requested — a QR will follow shortly');
+
+      return json(res, 200, state === 'open' ? { state, message: 'already connected' } : { state });
     } catch (e) {
       return json(res, 500, { message: 'could not start a new session: ' + e.message });
     }
-
-    console.log('[wa] reconnect requested — a QR will follow shortly');
-
-    return json(res, 200, { state });
   }
 
   const match = url.pathname.match(/^\/message\/sendText\/([\w-]+)$/);
@@ -294,6 +256,7 @@ const server = createServer(async (req, res) => {
     const text = String(body.text || '');
     if (!number || !text) return json(res, 400, { message: 'number and text are required' });
 
+    const { state } = status();
     if (state !== 'open') return json(res, 503, { message: `not connected (state: ${state})` });
 
     if (DRY_RUN) {
@@ -302,7 +265,7 @@ const server = createServer(async (req, res) => {
     }
 
     try {
-      const sent = await sock.sendMessage(`${number}@s.whatsapp.net`, { text });
+      const sent = await wa.socket().sendMessage(`${number}@s.whatsapp.net`, { text });
       console.log(`[wa] sent -> ${number.slice(0, 4)}***`);
       return json(res, 201, { key: sent?.key });
     } catch (e) {
@@ -334,5 +297,20 @@ if (BIND !== '127.0.0.1' && API_KEY === DEV_API_KEY) {
 
 server.listen(PORT, BIND, () => {
   console.log(`[wa] listening on http://${BIND}:${PORT}  instance=${INSTANCE}  dry_run=${DRY_RUN}`);
-  connect().catch((e) => console.error('[wa] connect failed', e));
+
+  if (DRY_RUN) {
+    console.log('[wa] DRY_RUN — no WhatsApp connection, sends are accepted and discarded');
+    return;
+  }
+
+  wa.start();
 });
+
+// Leave cleanly on a service restart, so the next process does not have to evict this one.
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.on(signal, () => {
+    wa.stop();
+    server.close();
+    setTimeout(() => process.exit(0), 500);
+  });
+}

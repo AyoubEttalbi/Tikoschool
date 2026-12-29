@@ -152,6 +152,10 @@ const Menu = ({ pendingNotices = 0 }) => {
     const role = usePage().props.auth.user.role;
     const [openDropdown, setOpenDropdown] = React.useState(null);
 
+    // Logout is sent once. On a slow day an impatient user clicked it 13 times; the browser
+    // drops the earlier requests but the server still runs every one of them.
+    const loggingOut = React.useRef(false);
+
     // One ref per rendered dropdown, keyed by label: a single shared ref is
     // overwritten by every .map() iteration, so adding a second dropdown
     // would silently break outside-click detection.
@@ -297,6 +301,21 @@ const Menu = ({ pendingNotices = 0 }) => {
                                     method={item.method}
                                     href={item.href}
                                     key={item.label}
+                                    onBefore={
+                                        item.method
+                                            ? () => {
+                                                  if (loggingOut.current) return false;
+                                                  loggingOut.current = true;
+                                              }
+                                            : undefined
+                                    }
+                                    onFinish={
+                                        item.method
+                                            ? () => {
+                                                  loggingOut.current = false;
+                                              }
+                                            : undefined
+                                    }
                                     title={item.label}
                                     aria-current={isActiveItem(item) && !item.method ? "page" : undefined}
                                     className={itemClasses(isActiveItem(item))}

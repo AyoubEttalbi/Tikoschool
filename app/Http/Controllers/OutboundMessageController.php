@@ -7,6 +7,7 @@ use App\Services\OutboundMessageService;
 use App\Support\SchoolScope;
 use App\Support\WhatsAppGateway;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Inertia\Inertia;
@@ -223,6 +224,17 @@ class OutboundMessageController extends Controller
             return back()->with('error', 'Aucune passerelle à connecter (WHATSAPP_DRIVER='.config('whatsapp.driver').').');
         }
 
+        /*
+         * One session request at a time, whoever clicks and however often. The gateway joins
+         * repeated requests on its own; this stops them from even piling up here, where each
+         * would hold a PHP worker for as long as the gateway takes to answer.
+         */
+        $lock = Cache::lock('whatsapp:gateway:connecting', 25);
+
+        if (! $lock->get()) {
+            return back()->with('success', 'Connexion déjà en cours. Le code QR apparaît dans quelques secondes.');
+        }
+
         try {
             $response = Http::withHeaders(['apikey' => (string) $config['api_key']])
                 // Longer than the status probe: this tears a socket down and opens a new
@@ -231,6 +243,8 @@ class OutboundMessageController extends Controller
                 ->post(rtrim($config['base_url'], '/').'/connect');
         } catch (\Throwable $e) {
             return back()->with('error', 'Passerelle injoignable — le service WhatsApp est-il démarré ?');
+        } finally {
+            $lock->release();
         }
 
         // The cached state is now a lie, and this page is about to re-read it.

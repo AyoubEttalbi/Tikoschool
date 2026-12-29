@@ -2287,13 +2287,18 @@ class TransactionController extends Controller
             ->with(['invoices' => function ($query) {
                 // Only include non-deleted invoices (same as TeacherController)
                 $query->whereNull('deleted_at');
-            }, 'student', 'student.school', 'student.class', 'offer'])
+            }, 'invoices.offer', 'student', 'student.school', 'student.class'])
             ->get();
 
         // Extract invoices from memberships
         $invoices = $memberships->flatMap(function ($membership) {
-            return $membership->invoices;
+            // The invoice's membership is the one it was loaded from: without this, reading
+            // $invoice->membership below ran one query per invoice.
+            return $membership->invoices->each->setRelation('membership', $membership);
         });
+
+        // Every teacher once, not once per invoice.
+        $teachers = \App\Models\Teacher::with('subjects')->get()->keyBy('id');
 
         $earnings = [];
         foreach ($invoices as $invoice) {
@@ -2343,7 +2348,7 @@ class TransactionController extends Controller
                     continue;
                 }
 
-                $teacher = \App\Models\Teacher::find($teacherData['teacherId']);
+                $teacher = $teachers->get($teacherData['teacherId']);
                 if (! $teacher) {
                     continue;
                 }
@@ -2482,13 +2487,17 @@ class TransactionController extends Controller
             ->with(['invoices' => function ($query) {
                 // Only include non-deleted invoices (same as TeacherController)
                 $query->whereNull('deleted_at');
-            }, 'student', 'student.school', 'student.class', 'offer'])
+            }, 'invoices.offer', 'invoices.student', 'student', 'student.school', 'student.class'])
             ->get();
 
         // Extract invoices from memberships
         $invoices = $memberships->flatMap(function ($membership) {
-            return $membership->invoices;
+            // The invoice's membership is the one it was loaded from: without this, reading
+            // $invoice->membership below ran one query per invoice.
+            return $membership->invoices->each->setRelation('membership', $membership);
         });
+
+        $teacher = \App\Models\Teacher::with('subjects')->find($teacherId);
 
         $result = [];
         foreach ($invoices as $invoice) {
@@ -2546,7 +2555,6 @@ class TransactionController extends Controller
                     if (isset($teacherData['teacherId']) && (string) $teacherData['teacherId'] === (string) $teacherId) {
                         // Calculate teacher share for this specific month based on Offer percentage
                         $offer = $invoice->offer;
-                        $teacher = \App\Models\Teacher::find($teacherData['teacherId']);
                         $teacherSubject = $teacherData['subject'] ?? ($teacher ? $teacher->subjects->first()->name : null) ?? 'Unknown';
 
                         // Use 0% when offer/subject mapping is missing

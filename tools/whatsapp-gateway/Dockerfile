@@ -11,7 +11,7 @@ WORKDIR /gateway
 COPY package.json ./
 RUN npm install --omit=dev --no-audit --no-fund
 
-COPY gateway.mjs ./
+COPY gateway.mjs connection.mjs ./
 
 # The linked-device credentials. Mounted as a named volume in compose — if this is ever
 # left as image state, every deploy logs the school out and somebody has to physically

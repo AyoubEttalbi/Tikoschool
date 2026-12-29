@@ -131,6 +131,11 @@ class CheckNotificationHealth extends Command
 
         $facts[] = ['Gateway', WhatsAppGateway::state(fresh: true)];
 
+        // 6. A gateway that reconnects in circles: it looks connected, and starves the server.
+        if ($unstable = WhatsAppGateway::instability()) {
+            $problems[] = $unstable;
+        }
+
         $this->table(['Check', 'Value'], $facts);
 
         if ($problems === []) {
