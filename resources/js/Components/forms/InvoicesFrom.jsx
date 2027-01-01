@@ -5,6 +5,12 @@ import InputField from "../InputField";
 import { router } from "@inertiajs/react";
 import React, { useEffect, useRef, useState } from "react";
 import { isPaid } from "@/utils/membershipStatus";
+import {
+    currentMonthValue,
+    monthLabel,
+    schoolYearLastDay,
+    schoolYearMonths,
+} from "@/utils/schoolYear";
 
 // Helper function to format date to 'YYYY-MM-DD' without timezone issues
 const formatDateToYYYYMMDD = (date) => {
@@ -120,12 +126,7 @@ const InvoicesForm = ({
             months: data?.months || 1,
             billDate: data?.billDate
                 ? String(data.billDate).slice(0, 10)
-                : (() => {
-                    const currentYear = today.getFullYear();
-                    const currentMonth = today.getMonth();
-                    const startYear = currentMonth >= 7 ? currentYear : currentYear - 1;
-                    return `${startYear}-08-01`;
-                })(),
+                : `${currentMonthValue(today)}-01`,
             creationDate: data?.creationDate ? String(data.creationDate).slice(0, 10) : todayFormatted,
             totalAmount: data?.totalAmount || 0,
             amountPaid: data?.amountPaid || 0,
@@ -140,34 +141,6 @@ const InvoicesForm = ({
     });
 
     const selectedMembershipId = watch("membership_id");
-    // Months list: Moroccan school year (August to July)
-    const monthsList = (() => {
-        const months = [];
-        const currentYear = today.getFullYear();
-        const currentMonth = today.getMonth(); // 0-based
-        
-        // Moroccan school year: August (month 7) to July (month 6)
-        // If we're in August or later, start from current year
-        // If we're before August, start from previous year
-        const startYear = currentMonth >= 7 ? currentYear : currentYear - 1;
-        
-        for (let i = 0; i < 12; i++) {
-            const monthIndex = (7 + i) % 12; // Start from August (7), wrap around to July (6)
-            const year = startYear + Math.floor((7 + i) / 12);
-            
-            const date = new Date(year, monthIndex, 1);
-            const monthNames = [
-                'Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin',
-                'Juillet', 'Août', 'Septembre', 'Octobre', 'Novembre', 'Décembre'
-            ];
-            const label = `${monthNames[monthIndex]} ${year}`;
-            const value = `${year}-${String(monthIndex + 1).padStart(2, "0")}`;
-            months.push({ label, value });
-        }
-        return months;
-    })();
-
-
     // Default: use selectedMonths from data if present (for update), else current month
     const [selectedMonths, setSelectedMonths] = useState(() => {
         // 1. Use selectedMonths (array) if present (update mode, new format)
@@ -201,26 +174,13 @@ const InvoicesForm = ({
             const billMonth = data.billDate.slice(0, 7);
             return [billMonth];
         }
-        // 6. For create mode: default to current month if it's in the school year, otherwise first month of school year
-        if (type === 'create') {
-            const currentMonth = today.getMonth(); // 0-based
-            const currentYear = today.getFullYear();
-            
-            // Check if current month is in the school year (August to July)
-            if (currentMonth >= 7) {
-                // We're in August or later, use current month
-                return [`${currentYear}-${String(currentMonth + 1).padStart(2, "0")}`];
-            } else {
-                // We're before August, use August of current year
-                return [`${currentYear}-08`];
-            }
-        }
-        // 7. Fallback to first month of school year
-        const currentYear = today.getFullYear();
-        const currentMonth = today.getMonth();
-        const startYear = currentMonth >= 7 ? currentYear : currentYear - 1;
-        return [`${startYear}-08`];
+        // 6. New invoice (or nothing usable above): the current month.
+        return [currentMonthValue(today)];
     });
+
+    // The school year's months, plus any selected one outside it: what is billed is
+    // always visible, and can be unticked. See @/utils/schoolYear.
+    const monthsList = schoolYearMonths(today, selectedMonths);
 
     // Keep form value in sync with local state
     useEffect(() => {
@@ -271,21 +231,6 @@ const InvoicesForm = ({
     const selectedMembership = StudentMemberships.find(
         (membership) => membership.id === parseInt(selectedMembershipId),
     );
-
-    // French month names shared by the school-year picker above.
-    const frenchMonthNames = [
-        'Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin',
-        'Juillet', 'Août', 'Septembre', 'Octobre', 'Novembre', 'Décembre'
-    ];
-
-    // "2026-09" -> "Septembre 2026". Falls back to the raw token when malformed.
-    const formatMonthValue = (value) => {
-        const parts = String(value ?? "").split("-").map(Number);
-        if (parts.length !== 2 || parts.some((n) => !Number.isFinite(n))) return String(value ?? "");
-        const [y, m] = parts;
-        if (m < 1 || m > 12) return String(value ?? "");
-        return `${frenchMonthNames[m - 1]} ${y}`;
-    };
 
     // Every YYYY-MM month already invoiced on this membership, sorted unique:
     // selected months plus, for partial-month charges, the billDate month (a
@@ -454,11 +399,8 @@ const InvoicesForm = ({
                 return formatDateToYYYYMMDD(firstDay);
             }
         }
-        // Default to first month of current school year if no months selected
-        const currentYear = today.getFullYear();
-        const currentMonth = today.getMonth();
-        const startYear = currentMonth >= 7 ? currentYear : currentYear - 1;
-        return `${startYear}-08-01`;
+        // No month selected: nothing can be saved yet, show the current month.
+        return `${currentMonthValue(today)}-01`;
     };
 
     const calculateEndDate = () => {
@@ -506,11 +448,8 @@ const InvoicesForm = ({
                 return formatDateToYYYYMMDD(lastDay);
             }
         }
-        // Default to end of current school year (July 31st)
-        const currentYear = today.getFullYear();
-        const currentMonth = today.getMonth();
-        const endYear = currentMonth >= 7 ? currentYear : currentYear - 1;
-        return `${endYear}-07-31`;
+        // No month selected: end of the current school year.
+        return schoolYearLastDay(today);
     };
 
     const onSubmit = (formData) => {
@@ -872,7 +811,7 @@ const InvoicesForm = ({
                                                                 {isRenewal
                                                                     ? " - À renouveler"
                                                                     : (paidRow
-                                                                        ? ` - Payé${lastBilled ? ` jusqu'en ${formatMonthValue(lastBilled)}` : ""}`
+                                                                        ? ` - Payé${lastBilled ? ` jusqu'en ${monthLabel(lastBilled)}` : ""}`
                                                                         : " - Impayé")}
                                                             </option>
                                                         );
